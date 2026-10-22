@@ -1,11 +1,12 @@
 import 'dart:io';
 import 'dart:math' as math;
-import 'dart:typed_data';
 import 'dart:ui';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:misnotas/editor/editor_screen.dart';
+import 'package:misnotas/editor/instruments.dart';
 import 'package:misnotas/ink/recognize.dart';
 import 'package:misnotas/ink/stroke.dart';
 import 'package:misnotas/model/elements.dart';
@@ -217,5 +218,42 @@ void main() {
       await tester.pump(const Duration(seconds: 4));
       expect(nb.pages.first.strokes, isEmpty, reason: tip);
     }
+  });
+
+  test('Instrument: borde cercano, proyección y giro', () {
+    final r = Instrument(InstrumentType.ruler, const Offset(100, 100));
+    final edge = r.edgeNear(const Offset(100, 100 - 11 * mm - 3), 5)!;
+    expect(Instrument.project(const Offset(120, 40), edge).dy, closeTo(100 - 11 * mm, 1e-9));
+    expect(r.contains(const Offset(100, 100)), isTrue);
+    r.angle = math.pi / 2;
+    expect(r.toLocal(r.toWorld(const Offset(10, 20))).dx, closeTo(10, 1e-9));
+    expect(r.degrees, 270);
+  });
+
+  testWidgets('la regla ajusta el trazo a su borde y se puede mover', (tester) async {
+    tester.view.physicalSize = const Size(1600, 1200);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final nb = Notebook.create(infinite: false, style: const PaperStyle());
+    await tester.pumpWidget(MaterialApp(home: EditorScreen(file: File('/nonexistent/x.misnota'), notebook: nb)));
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyR);
+    await tester.pump();
+
+    // Borde superior de la regla: centro de la vista menos medio ancho (escala 2).
+    final edgeY = 600 - 11 * mm * 2;
+    final g = await tester.startGesture(Offset(700, edgeY - 10), kind: PointerDeviceKind.stylus);
+    await g.moveTo(Offset(800, edgeY - 16));
+    await g.moveTo(Offset(900, edgeY + 5));
+    await g.up();
+    await tester.pump();
+    final ys = nb.pages.first.strokes.single.points.map((p) => p.dy).toSet();
+    expect(ys, hasLength(1));
+
+    // Arrastrar desde el centro mueve la regla, no dibuja.
+    final m = await tester.startGesture(const Offset(800, 600), kind: PointerDeviceKind.stylus);
+    await m.moveTo(const Offset(800, 700));
+    await m.up();
+    await tester.pump();
+    expect(nb.pages.first.strokes, hasLength(1));
   });
 }

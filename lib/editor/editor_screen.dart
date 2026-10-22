@@ -19,12 +19,13 @@ import '../platform/tablet_mapper.dart';
 import '../render/page_render.dart';
 import '../render/raster.dart';
 import '../storage/library.dart';
+import 'instruments.dart';
 import 'paper_sheet.dart';
 import 'text_dialog.dart';
 
 enum Tool { pen, highlighter, eraser, lasso, shape, text, laser, fadeInk }
 
-enum _InkMode { draw, erase, lasso, selMove, selScale, shapeCreate, shapeHandle, shapeMove, textTap, laser, ignore }
+enum _InkMode { draw, erase, lasso, selMove, selScale, shapeCreate, shapeHandle, shapeMove, textTap, laser, instrMove, instrRotate, ignore }
 
 class EditorScreen extends StatefulWidget {
   const EditorScreen({super.key, required this.file, required this.notebook});
@@ -117,6 +118,12 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
   late final Ticker _ticker = createTicker(_onTick);
   final _clock = Stopwatch()..start();
   bool _presenting = false;
+
+  // Instrumento (regla, escuadra, transportador).
+  Instrument? _instrument;
+  (Offset, Offset)? _snapEdge; // borde al que se ajusta el trazo actual (mundo)
+  final Map<int, Offset> _instrPointers = {}; // dedos moviendo/girando el instrumento
+  double _rotateOffset = 0;
 
   // Tableta gráfica (Hyprland).
   TabletMapMode _tabletMode = TabletMapMode.off;
@@ -415,12 +422,35 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
   }
 
   void _onDown(PointerDownEvent e) {
+    final inst = _instrument;
+    if (inst != null && _isPanPointer(e) && _panPointers.isEmpty &&
+        (_instrPointers.isNotEmpty || inst.contains(_toWorld(e.localPosition)))) {
+      _instrPointers[e.pointer] = e.localPosition;
+      return;
+    }
     if (_isPanPointer(e)) {
       _panPointers[e.pointer] = e.localPosition;
       return;
     }
     if (_inkPointer != null) return;
     final pos = e.localPosition;
+    _snapEdge = null;
+
+    if (inst != null && !_isEraserEvent(e)) {
+      final w = _toWorld(pos);
+      if ((w - inst.handle).distance <= 16 / _scale) {
+        _start(e, _InkMode.instrRotate);
+        _rotateOffset = inst.angle - (w - inst.center).direction;
+        return;
+      }
+      final inks = _tool == Tool.pen || _tool == Tool.highlighter || _tool == Tool.fadeInk;
+      if (inks) _snapEdge = inst.edgeNear(w, 18 / _scale);
+      if (_snapEdge == null && inst.contains(w)) {
+        _start(e, _InkMode.instrMove);
+        _dragStart = w;
+        return;
+      }
+    }
 
     if (_isEraserEvent(e)) {
       _start(e, _InkMode.erase);
@@ -478,7 +508,8 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
       }
       return true;
     }());
-    final page = _pageAt(pos);
+    final snapStart = _snapEdge == null ? pos : _toScreen(Instrument.project(_toWorld(pos), _snapEdge!));
+    final page = _pageAt(snapStart);
     if (page == null) return;
     _clearSelection();
     _start(e, _InkMode.draw);
@@ -489,8 +520,8 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
       size: isHl ? _size * 5 : _size * 2,
       kind: isHl ? StrokeKind.highlighter : StrokeKind.pen,
       hasPressure: _hasPressure(e),
-    )..add(_toPage(page, pos), _pressure(e));
-    if (_tool == Tool.pen) _armHold(pos);
+    )..add(_inkPos(page, pos), _pressure(e));
+    if (_tool == Tool.pen && _snapEdge == null) _armHold(pos);
     _overlay.value++;
   }
 
@@ -500,6 +531,10 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
   }
 
   void _onMove(PointerMoveEvent e) {
+    if (_instrPointers.containsKey(e.pointer)) {
+      _onInstrPointerMove(e.pointer, e.localPosition);
+      return;
+    }
     if (_panPointers.containsKey(e.pointer)) {
       _onPanPointerMove(e.pointer, e.localPosition);
       return;
@@ -508,8 +543,15 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
     final pos = e.localPosition;
     switch (_mode!) {
       case _InkMode.draw:
-        _live!.add(_toPage(_livePage!, pos), _pressure(e));
-        if ((pos - _holdAnchor).distance > 4) _armHold(pos);
+        _live!.add(_inkPos(_livePage!, pos), _pressure(e));
+        if (_snapEdge == null && (pos - _holdAnchor).distance > 4) _armHold(pos);
+      case _InkMode.instrMove:
+        final w = _toWorld(pos);
+        _instrument!.center += w - _dragStart;
+        _dragStart = w;
+      case _InkMode.instrRotate:
+        final inst = _instrument!;
+        inst.angle = _snapAngle((_toWorld(pos) - inst.center).direction + _rotateOffset);
       case _InkMode.shapeCreate:
         _setActiveShape(_activeShape!.resizedFrom(_dragStart, _toPage(_shapePage!, pos)));
       case _InkMode.shapeHandle:
@@ -538,6 +580,7 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
   }
 
   void _onUp(PointerEvent e) {
+    if (_instrPointers.remove(e.pointer) != null) return;
     if (_panPointers.remove(e.pointer) != null) return;
     if (e.pointer != _inkPointer) return;
     final mode = _mode!;
@@ -556,6 +599,8 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
           _commit(page, strokes: [...nb.pages[page].strokes, s]);
         }
       case _InkMode.laser:
+      case _InkMode.instrMove:
+      case _InkMode.instrRotate:
         break;
       case _InkMode.erase:
       case _InkMode.shapeCreate:
@@ -604,6 +649,45 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
     if (_activeShape != null && !keptEls.contains(_activeShape)) _activeShape = null;
     _committed.value++;
   }
+
+  // ---------- Instrumentos ----------
+
+  Offset _toScreen(Offset world) => world * _scale + _pan;
+
+  /// Posición de tinta en coordenadas de página; ajustada al borde del instrumento.
+  Offset _inkPos(int page, Offset screen) => _snapEdge == null
+      ? _toPage(page, screen)
+      : Instrument.project(_toWorld(screen), _snapEdge!) - _pageOrigin(page);
+
+  /// Imanta a múltiplos de 15° cuando está a menos de 2°.
+  static double _snapAngle(double a) {
+    const step = math.pi / 12, tol = 2 * math.pi / 180;
+    final nearest = (a / step).round() * step;
+    return (a - nearest).abs() < tol ? nearest : a;
+  }
+
+  /// 1 dedo mueve el instrumento; 2 lo mueven y lo giran.
+  void _onInstrPointerMove(int pointer, Offset pos) {
+    final inst = _instrument;
+    if (inst == null) return;
+    final before = Map.of(_instrPointers);
+    _instrPointers[pointer] = pos;
+    Offset centroid(Iterable<Offset> ps) => ps.reduce((a, b) => a + b) / ps.length.toDouble();
+    inst.center += (centroid(_instrPointers.values) - centroid(before.values)) / _scale;
+    if (_instrPointers.length >= 2) {
+      final keys = _instrPointers.keys.take(2).toList();
+      final a0 = (before[keys[1]]! - before[keys[0]]!).direction;
+      final a1 = (_instrPointers[keys[1]]! - _instrPointers[keys[0]]!).direction;
+      inst.angle += a1 - a0;
+    }
+    _overlay.value++;
+  }
+
+  void _showInstrument(InstrumentType? type) => setState(() {
+        _instrument = type == null ? null : Instrument(type, _toWorld(_viewSize.center(Offset.zero)));
+        _instrPointers.clear();
+        _overlay.value++;
+      });
 
   // ---------- Presentación ----------
 
@@ -968,6 +1052,8 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
           const SingleActivator(LogicalKeyboardKey.keyK): () => _setTool(Tool.laser),
           const SingleActivator(LogicalKeyboardKey.keyG): () => _setTool(Tool.fadeInk),
           const SingleActivator(LogicalKeyboardKey.f5): _togglePresenting,
+          const SingleActivator(LogicalKeyboardKey.keyR): () =>
+              _showInstrument(_instrument == null ? InstrumentType.ruler : null),
         },
         child: Focus(
           autofocus: true,
@@ -1056,6 +1142,16 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
             toolBtn(Tool.eraser, Icons.auto_fix_normal, 'Borrador (E)'),
             toolBtn(Tool.lasso, Icons.gesture, 'Lazo (L)'),
             toolBtn(Tool.text, Icons.title, 'Texto y fórmulas (T)'),
+            PopupMenuButton<String>(
+              tooltip: 'Instrumentos (R)',
+              icon: Icon(Icons.straighten, color: _instrument != null ? scheme.primary : null),
+              onSelected: (v) => _showInstrument(InstrumentType.values.asNameMap()[v]),
+              itemBuilder: (_) => [
+                for (final t in InstrumentType.values)
+                  CheckedPopupMenuItem(value: t.name, checked: _instrument?.type == t, child: Text(t.label)),
+                if (_instrument != null) const PopupMenuItem(value: 'none', child: Text('Ocultar')),
+              ],
+            ),
             toolBtn(Tool.laser, Icons.highlight_alt, 'Puntero láser (K)'),
             toolBtn(Tool.fadeInk, Icons.auto_awesome, 'Tinta temporal (G)'),
             PopupMenuButton<ShapeType>(
@@ -1377,6 +1473,8 @@ class _OverlayPainter extends CustomPainter {
       canvas.drawCircle(r.bottomRight, 4 / s._scale, Paint()..color = Colors.white);
       canvas.restore();
     }
+
+    s._instrument?.paint(canvas, s._scale);
 
     if ((s._activeShape, s._shapePage) case (final shape?, final page?) when s._tool == Tool.shape) {
       final o = s._pageOrigin(page);
