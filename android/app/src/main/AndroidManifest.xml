@@ -2,7 +2,7 @@
     <!-- Biblioteca en carpeta compartida (sincronizada con Drive por otra app). -->
     <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
     <application
-        android:label="misnotas"
+        android:label="MisNotas"
         android:name="${applicationName}"
         android:icon="@mipmap/ic_launcher">
         <activity

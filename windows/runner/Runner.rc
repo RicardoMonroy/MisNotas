@@ -90,12 +90,12 @@ BEGIN
         BLOCK "040904e4"
         BEGIN
             VALUE "CompanyName", "dev.misnotas" "\0"
-            VALUE "FileDescription", "misnotas" "\0"
+            VALUE "FileDescription", "MisNotas" "\0"
             VALUE "FileVersion", VERSION_AS_STRING "\0"
             VALUE "InternalName", "misnotas" "\0"
             VALUE "LegalCopyright", "Copyright (C) 2026 dev.misnotas. All rights reserved." "\0"
             VALUE "OriginalFilename", "misnotas.exe" "\0"
-            VALUE "ProductName", "misnotas" "\0"
+            VALUE "ProductName", "MisNotas" "\0"
             VALUE "ProductVersion", VERSION_AS_STRING "\0"
         END
     END
