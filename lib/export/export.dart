@@ -3,6 +3,7 @@ import 'dart:ui';
 
 import 'package:pdf/pdf.dart';
 
+import '../model/elements.dart';
 import '../model/notebook.dart';
 import '../model/paper.dart';
 
@@ -78,6 +79,23 @@ Future<Uint8List> exportPdf(Notebook nb) async {
 
     g.saveContext();
     clipTo(area);
+    for (final e in page.elements) {
+      switch (e) {
+        case ShapeElement():
+          setColor(e.color, stroke: true);
+          g.setLineWidth(e.width);
+          g.setLineCap(PdfLineCap.round);
+          g.setLineJoin(PdfLineJoin.round);
+          for (final line in e.polylines()) {
+            if (line.length < 2) continue;
+            g.moveTo(x(line.first.dx), y(line.first.dy));
+            for (final pt in line.skip(1)) {
+              g.lineTo(x(pt.dx), y(pt.dy));
+            }
+            g.strokePath();
+          }
+      }
+    }
     for (final s in page.strokes) {
       final o = s.outline;
       if (o.length < 3) continue;

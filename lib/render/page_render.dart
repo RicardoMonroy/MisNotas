@@ -4,6 +4,7 @@ import 'dart:ui' as ui;
 import 'package:flutter/painting.dart';
 
 import '../ink/stroke.dart';
+import '../model/elements.dart';
 import '../model/notebook.dart';
 import '../model/paper.dart';
 
@@ -11,14 +12,37 @@ void paintStroke(Canvas canvas, Stroke s) {
   canvas.drawPath(s.path, Paint()..color = s.color);
 }
 
-/// Papel + trazos de una página, en coordenadas de página.
-void paintPage(Canvas canvas, NotePage page, {Set<Stroke> hidden = const {}}) {
-  paintPagePaper(canvas, page.style);
-  canvas.save();
-  canvas.clipRect(Offset.zero & page.style.size);
+void paintElement(Canvas canvas, PageElement e) {
+  switch (e) {
+    case ShapeElement():
+      canvas.drawPath(
+        e.path(),
+        Paint()
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = e.width
+          ..strokeCap = StrokeCap.round
+          ..strokeJoin = StrokeJoin.round
+          ..color = e.color,
+      );
+  }
+}
+
+/// Elementos y trazos (sin papel), omitiendo los de [hidden].
+void paintContent(Canvas canvas, NotePage page, {Set<Object> hidden = const {}}) {
+  for (final e in page.elements) {
+    if (!hidden.contains(e)) paintElement(canvas, e);
+  }
   for (final s in page.strokes) {
     if (!hidden.contains(s)) paintStroke(canvas, s);
   }
+}
+
+/// Papel + contenido de una página, en coordenadas de página.
+void paintPage(Canvas canvas, NotePage page, {Set<Object> hidden = const {}}) {
+  paintPagePaper(canvas, page.style);
+  canvas.save();
+  canvas.clipRect(Offset.zero & page.style.size);
+  paintContent(canvas, page, hidden: hidden);
   canvas.restore();
 }
 
@@ -42,9 +66,7 @@ Future<Uint8List> renderPagePng(Notebook nb, int index, {double pixelsPerPoint =
     final s = page.style;
     canvas.drawRect(area, Paint()..color = s.background);
     paintPattern(canvas, s.pattern, s.dark, area, Offset.zero);
-    for (final st in page.strokes) {
-      paintStroke(canvas, st);
-    }
+    paintContent(canvas, page);
   } else {
     paintPage(canvas, page);
   }

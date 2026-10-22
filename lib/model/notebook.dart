@@ -1,10 +1,16 @@
 import 'dart:ui';
 
 import '../ink/stroke.dart';
+import 'elements.dart';
 import 'paper.dart';
 
+/// Contenido editable de una página; el historial guarda estas instantáneas.
+typedef PageContent = ({List<Stroke> strokes, List<PageElement> elements});
+
 class NotePage {
-  NotePage({required this.style, List<Stroke>? strokes}) : strokes = strokes ?? [];
+  NotePage({required this.style, List<Stroke>? strokes, List<PageElement>? elements})
+      : strokes = strokes ?? [],
+        elements = elements ?? [];
 
   PaperStyle style;
 
@@ -12,15 +18,29 @@ class NotePage {
   /// para que el historial y la caché de dibujo comparen por identidad.
   List<Stroke> strokes;
 
+  /// Figuras, textos e imágenes; se dibujan debajo de la tinta.
+  List<PageElement> elements;
+
+  PageContent get content => (strokes: strokes, elements: elements);
+  set content(PageContent c) {
+    strokes = c.strokes;
+    elements = c.elements;
+  }
+
   Map<String, dynamic> toJson() => {
         'style': style.toJson(),
         'strokes': [for (final s in strokes) s.toJson()],
+        'elements': [for (final e in elements) e.toJson()],
       };
 
   factory NotePage.fromJson(Map<String, dynamic> j) => NotePage(
         style: PaperStyle.fromJson(j['style'] as Map<String, dynamic>),
         strokes: [
           for (final s in j['strokes'] as List) Stroke.fromJson(s as Map<String, dynamic>),
+        ],
+        elements: [
+          for (final e in (j['elements'] as List?) ?? const [])
+            ?PageElement.fromJson(e as Map<String, dynamic>),
         ],
       );
 }
@@ -40,8 +60,11 @@ class Notebook {
   /// Rectángulo de todos los trazos (para exportar el lienzo infinito).
   Rect? inkBounds(int page) {
     Rect? r;
-    for (final s in pages[page].strokes) {
-      r = r == null ? s.bounds : r.expandToInclude(s.bounds);
+    for (final b in [
+      for (final s in pages[page].strokes) s.bounds,
+      for (final e in pages[page].elements) e.bounds,
+    ]) {
+      r = r == null ? b : r.expandToInclude(b);
     }
     return r;
   }

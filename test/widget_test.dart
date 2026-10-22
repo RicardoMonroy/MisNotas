@@ -1,10 +1,13 @@
 import 'dart:io';
+import 'dart:math' as math;
 import 'dart:ui';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:misnotas/editor/editor_screen.dart';
+import 'package:misnotas/ink/recognize.dart';
 import 'package:misnotas/ink/stroke.dart';
+import 'package:misnotas/model/elements.dart';
 import 'package:misnotas/model/notebook.dart';
 import 'package:misnotas/model/paper.dart';
 import 'package:misnotas/platform/tablet_mapper.dart';
@@ -44,6 +47,33 @@ void main() {
     });
   });
 
+  group('recognizeShape', () {
+    const c = Colors.black;
+    List<Offset> circle(Offset ctr, double r) =>
+        [for (var i = 0; i <= 40; i++) ctr + Offset.fromDirection(i * 2 * math.pi / 40, r)];
+    List<Offset> poly(List<Offset> v) => [
+          for (var i = 0; i < v.length; i++)
+            for (var t = 0.0; t < 1; t += 0.1) Offset.lerp(v[i], v[(i + 1) % v.length], t)!,
+          v.first,
+        ];
+
+    test('línea', () => expect(recognizeShape([for (var x = 0.0; x <= 100; x += 5) Offset(x, x * 0.5 + (x % 10 == 0 ? 1 : -1))], c, 2)?.type, ShapeType.line));
+    test('círculo', () => expect(recognizeShape(circle(const Offset(50, 50), 40), c, 2)?.type, ShapeType.circle));
+    test('rectángulo', () => expect(recognizeShape(poly(const [Offset(0, 0), Offset(120, 0), Offset(120, 60), Offset(0, 60)]), c, 2)?.type, ShapeType.rect));
+    test('triángulo', () => expect(recognizeShape(poly(const [Offset(0, 100), Offset(100, 100), Offset(50, 0)]), c, 2)?.type, ShapeType.triangle));
+    test('garabato no se reconoce', () => expect(recognizeShape(const [Offset(0, 0), Offset(50, 80), Offset(10, 90), Offset(90, 5), Offset(40, 40), Offset(100, 100)], c, 2), isNull));
+  });
+
+  test('ShapeElement JSON, hitTest y transformación', () {
+    final sh = ShapeElement.create(ShapeType.rect, const Offset(0, 0), const Offset(100, 50), Colors.red, 2);
+    final back = ShapeElement.fromJson(sh.toJson());
+    expect(back.type, ShapeType.rect);
+    expect(back.pts, sh.pts);
+    expect(sh.hitTest(const Offset(50, 1), 3), isTrue);
+    expect(sh.hitTest(const Offset(50, 25), 3), isFalse); // interior hueco
+    expect(sh.transformed(delta: const Offset(10, 0)).pts.first, const Offset(10, 0));
+  });
+
   test('containAspect encaja la proporción de la tableta centrada', () {
     final wide = containAspect(const Rect.fromLTWH(0, 0, 2000, 1000), 1.6);
     expect(wide, const Rect.fromLTWH(200, 0, 1600, 1000));
@@ -70,6 +100,7 @@ void main() {
     expect(back.pages.single.style.pattern, PaperPattern.dots);
     expect(back.pages.single.style.dark, isTrue);
     expect(back.pages.single.strokes.single.points.first.dx, 1);
+    expect(back.pages.single.elements, isEmpty);
     expect(Library.freeNotebookFile(dir, 'Álgebra: tema 1').path.endsWith('(2).misnota'), isTrue);
   });
 
@@ -100,5 +131,41 @@ void main() {
     await t.up();
     await tester.pump();
     expect(nb.pages.first.strokes, isEmpty);
+  });
+
+  testWidgets('herramienta de figuras crea, edita y deshace', (tester) async {
+    tester.view.physicalSize = const Size(1600, 1200);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final nb = Notebook.create(infinite: false, style: const PaperStyle());
+    await tester.pumpWidget(MaterialApp(home: EditorScreen(file: File('/nonexistent/x.misnota'), notebook: nb)));
+
+    await tester.tap(find.byTooltip('Figuras (F)'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Rectángulo'));
+    await tester.pumpAndSettle();
+
+    final g = await tester.startGesture(const Offset(600, 400), kind: PointerDeviceKind.stylus);
+    await g.moveTo(const Offset(800, 500));
+    await g.up();
+    await tester.pump();
+    final rect = nb.pages.first.elements.single as ShapeElement;
+    expect(rect.type, ShapeType.rect);
+
+    // Arrastrar la esquina final la mueve; la otra se queda.
+    final end = await tester.startGesture(const Offset(800, 500), kind: PointerDeviceKind.stylus);
+    await end.moveTo(const Offset(900, 600));
+    await end.up();
+    await tester.pump();
+    final edited = nb.pages.first.elements.single as ShapeElement;
+    expect(edited.pts.first, rect.pts.first);
+    expect(edited.pts.last, isNot(rect.pts.last));
+
+    await tester.tap(find.byTooltip('Deshacer'));
+    await tester.pump();
+    expect((nb.pages.first.elements.single as ShapeElement).pts.last, rect.pts.last);
+    await tester.tap(find.byTooltip('Deshacer'));
+    await tester.pump();
+    expect(nb.pages.first.elements, isEmpty);
   });
 }

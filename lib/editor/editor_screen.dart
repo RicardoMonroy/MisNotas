@@ -9,7 +9,9 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../export/export.dart';
+import '../ink/recognize.dart';
 import '../ink/stroke.dart';
+import '../model/elements.dart';
 import '../model/notebook.dart';
 import '../model/paper.dart';
 import '../platform/tablet_mapper.dart';
@@ -17,9 +19,9 @@ import '../render/page_render.dart';
 import '../storage/library.dart';
 import 'paper_sheet.dart';
 
-enum Tool { pen, highlighter, eraser, lasso }
+enum Tool { pen, highlighter, eraser, lasso, shape }
 
-enum _InkMode { draw, erase, lasso, selMove, selScale }
+enum _InkMode { draw, erase, lasso, selMove, selScale, shapeCreate, shapeHandle, shapeMove, ignore }
 
 class EditorScreen extends StatefulWidget {
   const EditorScreen({super.key, required this.file, required this.notebook});
@@ -62,9 +64,9 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
   double _size = _sizes[1];
   bool _fingerDraws = false;
 
-  // Historial: por cada cambio, las listas de trazos previas de las páginas tocadas.
-  final List<Map<int, List<Stroke>>> _undo = [];
-  final List<Map<int, List<Stroke>>> _redo = [];
+  // Historial: por cada cambio, el contenido previo de las páginas tocadas.
+  final List<Map<int, PageContent>> _undo = [];
+  final List<Map<int, PageContent>> _redo = [];
 
   // Entrada.
   final Map<int, Offset> _panPointers = {};
@@ -73,24 +75,35 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
   int? _livePage;
   Stroke? _live;
   List<Offset> _lasso = [];
-  Map<int, List<Stroke>>? _eraseBefore;
+  /// Contenido previo de las páginas que un gesto modifica en vivo (borrador, figuras).
+  Map<int, PageContent>? _gestureBefore;
   Offset _dragStart = Offset.zero;
+  Timer? _holdTimer;
+  Offset _holdAnchor = Offset.zero;
+
+  // Figuras.
+  ShapeType _shapeType = ShapeType.rect;
+  int? _shapePage;
+  ShapeElement? _activeShape;
+  int _handle = 0;
   double _lastPanZoomScale = 1;
 
   // Selección (coordenadas de página).
   int? _selPage;
   List<Stroke> _sel = [];
+  List<PageElement> _selEls = [];
+  Object _selKey = Object(); // cambia con cada selección (clave de caché)
   Rect _selBounds = Rect.zero;
   Offset _selDelta = Offset.zero;
   double _selScale = 1;
-  List<Stroke> _clipboard = [];
+  PageContent _clipboard = (strokes: const [], elements: const []);
 
   // Guardado.
   Timer? _saveTimer;
   Future<void> _saving = Future.value();
   bool _dirty = false;
 
-  final _pictureCache = Expando<(Object, Object, Object, ui.Picture)>();
+  final _pictureCache = Expando<(Object, Object, Object, Object, ui.Picture)>();
 
   // Tableta gráfica (Hyprland).
   TabletMapMode _tabletMode = TabletMapMode.off;
@@ -209,13 +222,17 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
 
   // ---------- Historial y guardado ----------
 
-  void _commit(Map<int, List<Stroke>> changes) {
-    final before = {for (final k in changes.keys) k: nb.pages[k].strokes};
-    changes.forEach((k, v) => nb.pages[k].strokes = v);
+  void _commit(int page, {List<Stroke>? strokes, List<PageElement>? elements}) {
+    final p = nb.pages[page];
+    final before = {page: p.content};
+    p.content = (strokes: strokes ?? p.strokes, elements: elements ?? p.elements);
     _pushHistory(before);
   }
 
-  void _pushHistory(Map<int, List<Stroke>> before) {
+  /// Guarda el contenido de [page] antes de modificarlo en vivo durante un gesto.
+  void _rememberBefore(int page) => _gestureBefore!.putIfAbsent(page, () => nb.pages[page].content);
+
+  void _pushHistory(Map<int, PageContent> before) {
     _undo.add(before);
     _redo.clear();
     _contentChanged();
@@ -228,12 +245,13 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
     setState(() {});
   }
 
-  void _swapHistory(List<Map<int, List<Stroke>>> from, List<Map<int, List<Stroke>>> to) {
+  void _swapHistory(List<Map<int, PageContent>> from, List<Map<int, PageContent>> to) {
     if (from.isEmpty) return;
     _clearSelection();
+    _activeShape = null;
     final snap = from.removeLast();
-    to.add({for (final k in snap.keys) k: nb.pages[k].strokes});
-    snap.forEach((k, v) => nb.pages[k].strokes = v);
+    to.add({for (final k in snap.keys) k: nb.pages[k].content});
+    snap.forEach((k, v) => nb.pages[k].content = v);
     _contentChanged();
   }
 
@@ -274,14 +292,18 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
         _selBounds.height * _selScale,
       );
 
-  void _select(int page, List<Stroke> strokes) {
-    _selPage = strokes.isEmpty ? null : page;
+  void _select(int page, List<Stroke> strokes, [List<PageElement> elements = const []]) {
+    final empty = strokes.isEmpty && elements.isEmpty;
+    _selPage = empty ? null : page;
     _sel = strokes;
+    _selEls = elements;
+    _selKey = Object();
     _selDelta = Offset.zero;
     _selScale = 1;
-    _selBounds = strokes.isEmpty
+    _selBounds = empty
         ? Rect.zero
-        : strokes.map((s) => s.bounds).reduce((a, b) => a.expandToInclude(b));
+        : [for (final s in strokes) s.bounds, for (final e in elements) e.bounds]
+            .reduce((a, b) => a.expandToInclude(b));
     _committed.value++;
     _overlay.value++;
     setState(() {});
@@ -291,48 +313,62 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
     if (_selPage != null) _select(0, []);
   }
 
-  void _applySelectionTransform() {
+  /// Sustituye en la página los trazos/elementos seleccionados por su versión
+  /// transformada y deja seleccionados los nuevos.
+  void _replaceSelection(Stroke Function(Stroke) fs, PageElement Function(PageElement) fe) {
     final page = _selPage!;
-    final map = {
-      for (final s in _sel) s: s.transformed(delta: _selDelta, scale: _selScale, anchor: _selAnchor),
-    };
-    _commit({page: [for (final s in nb.pages[page].strokes) map[s] ?? s]});
-    _select(page, map.values.toList());
+    final sm = {for (final s in _sel) s: fs(s)};
+    final em = {for (final e in _selEls) e: fe(e)};
+    final p = nb.pages[page];
+    _commit(
+      page,
+      strokes: [for (final s in p.strokes) sm[s] ?? s],
+      elements: [for (final e in p.elements) em[e] ?? e],
+    );
+    _select(page, sm.values.toList(), em.values.toList());
   }
 
-  void _recolorSelection(Color c) {
-    final page = _selPage!;
-    final map = {
-      for (final s in _sel)
-        s: s.transformed(color: s.kind == StrokeKind.highlighter ? c.withValues(alpha: 0.35) : c),
-    };
-    _commit({page: [for (final s in nb.pages[page].strokes) map[s] ?? s]});
-    _select(page, map.values.toList());
-  }
+  void _applySelectionTransform() => _replaceSelection(
+        (s) => s.transformed(delta: _selDelta, scale: _selScale, anchor: _selAnchor),
+        (e) => e.transformed(delta: _selDelta, scale: _selScale, anchor: _selAnchor),
+      );
+
+  void _recolorSelection(Color c) => _replaceSelection(
+        (s) => s.transformed(color: s.kind == StrokeKind.highlighter ? c.withValues(alpha: 0.35) : c),
+        (e) => e.transformed(color: c),
+      );
 
   void _deleteSelection() {
     if (_selPage == null) return;
     final page = _selPage!;
-    final gone = _sel.toSet();
-    _commit({page: nb.pages[page].strokes.where((s) => !gone.contains(s)).toList()});
+    final gone = <Object>{..._sel, ..._selEls};
+    final p = nb.pages[page];
+    _commit(
+      page,
+      strokes: p.strokes.where((s) => !gone.contains(s)).toList(),
+      elements: p.elements.where((e) => !gone.contains(e)).toList(),
+    );
     _clearSelection();
   }
 
   void _copySelection() {
     if (_selPage == null) return;
-    _clipboard = _sel;
+    _clipboard = (strokes: _sel, elements: _selEls);
     setState(() {});
   }
 
   void _paste() {
-    if (_clipboard.isEmpty) return;
+    final (:strokes, :elements) = _clipboard;
+    if (strokes.isEmpty && elements.isEmpty) return;
     final page = _currentPage;
-    final bounds = _clipboard.map((s) => s.bounds).reduce((a, b) => a.expandToInclude(b));
-    final target = _toPage(page, _viewSize.center(Offset.zero));
-    final delta = target - bounds.center;
-    final pasted = [for (final s in _clipboard) s.transformed(delta: delta)];
-    _commit({page: [...nb.pages[page].strokes, ...pasted]});
-    _select(page, pasted);
+    final bounds = [for (final s in strokes) s.bounds, for (final e in elements) e.bounds]
+        .reduce((a, b) => a.expandToInclude(b));
+    final delta = _toPage(page, _viewSize.center(Offset.zero)) - bounds.center;
+    final ps = [for (final s in strokes) s.transformed(delta: delta)];
+    final pe = [for (final e in elements) e.transformed(delta: delta)];
+    final p = nb.pages[page];
+    _commit(page, strokes: [...p.strokes, ...ps], elements: [...p.elements, ...pe]);
+    _select(page, ps, pe);
   }
 
   // ---------- Entrada ----------
@@ -365,8 +401,13 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
 
     if (_isEraserEvent(e)) {
       _start(e, _InkMode.erase);
-      _eraseBefore = {};
+      _gestureBefore = {};
       _eraseAt(pos);
+      return;
+    }
+
+    if (_tool == Tool.shape) {
+      _onShapeDown(e, pos);
       return;
     }
 
@@ -411,6 +452,7 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
       kind: isHl ? StrokeKind.highlighter : StrokeKind.pen,
       hasPressure: _hasPressure(e),
     )..add(_toPage(page, pos), _pressure(e));
+    if (!isHl) _armHold(pos);
     _overlay.value++;
   }
 
@@ -429,6 +471,17 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
     switch (_mode!) {
       case _InkMode.draw:
         _live!.add(_toPage(_livePage!, pos), _pressure(e));
+        if ((pos - _holdAnchor).distance > 4) _armHold(pos);
+      case _InkMode.shapeCreate:
+        _setActiveShape(_activeShape!.resizedFrom(_dragStart, _toPage(_shapePage!, pos)));
+      case _InkMode.shapeHandle:
+        _setActiveShape(_activeShape!.withPoint(_handle, _toPage(_shapePage!, pos)));
+      case _InkMode.shapeMove:
+        final p = _toPage(_shapePage!, pos);
+        _setActiveShape(_activeShape!.transformed(delta: p - _dragStart));
+        _dragStart = p;
+      case _InkMode.ignore:
+        break;
       case _InkMode.erase:
         _eraseAt(pos);
       case _InkMode.lasso:
@@ -449,20 +502,33 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
     final mode = _mode!;
     _inkPointer = null;
     _mode = null;
+    _holdTimer?.cancel();
     switch (mode) {
       case _InkMode.draw:
         final s = _live!..finish();
         _live = null;
         final page = _livePage!;
-        _commit({page: [...nb.pages[page].strokes, s]});
+        _commit(page, strokes: [...nb.pages[page].strokes, s]);
       case _InkMode.erase:
-        if (_eraseBefore!.isNotEmpty) _pushHistory(_eraseBefore!);
-        _eraseBefore = null;
+      case _InkMode.shapeCreate:
+      case _InkMode.shapeHandle:
+      case _InkMode.shapeMove:
+      case _InkMode.ignore:
+        final before = _gestureBefore;
+        _gestureBefore = null;
+        if (before != null && before.entries.any((e) => !identical(e.value.elements, nb.pages[e.key].elements) || !identical(e.value.strokes, nb.pages[e.key].strokes))) {
+          _pushHistory(before);
+        }
       case _InkMode.lasso:
         final page = _livePage!;
         final path = Path()..addPolygon(_lasso, true);
         _lasso = [];
-        _select(page, nb.pages[page].strokes.where((s) => s.insideLasso(path)).toList());
+        final p = nb.pages[page];
+        _select(
+          page,
+          p.strokes.where((s) => s.insideLasso(path)).toList(),
+          p.elements.where((e) => path.contains(e.bounds.center)).toList(),
+        );
       case _InkMode.selMove:
       case _InkMode.selScale:
         if (_selDelta != Offset.zero || _selScale != 1) _applySelectionTransform();
@@ -474,12 +540,101 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
     final page = _pageAt(screen);
     if (page == null) return;
     final p = _toPage(page, screen);
-    final strokes = nb.pages[page].strokes;
-    final kept = strokes.where((s) => !s.hitTest(p, 8 / _scale)).toList();
-    if (kept.length == strokes.length) return;
-    _eraseBefore!.putIfAbsent(page, () => strokes);
-    nb.pages[page].strokes = kept;
+    final np = nb.pages[page];
+    final tol = 8 / _scale;
+    final kept = np.strokes.where((s) => !s.hitTest(p, tol)).toList();
+    // El borrador quita figuras, pero no textos ni imágenes (se borran con el lazo).
+    final keptEls = np.elements.where((e) => e is! ShapeElement || !e.hitTest(p, tol)).toList();
+    if (kept.length == np.strokes.length && keptEls.length == np.elements.length) return;
+    _rememberBefore(page);
+    np.content = (strokes: kept, elements: keptEls);
+    if (_activeShape != null && !keptEls.contains(_activeShape)) _activeShape = null;
     _committed.value++;
+  }
+
+  // ---------- Figuras ----------
+
+  void _onShapeDown(PointerDownEvent e, Offset pos) {
+    _clearSelection();
+    if (_activeShape case final shape?) {
+      final p = _toPage(_shapePage!, pos);
+      for (var i = 0; i < shape.pts.length; i++) {
+        if ((shape.pts[i] - p).distance <= 14 / _scale) {
+          _beginShapeGesture(e, _InkMode.shapeHandle, _shapePage!);
+          _handle = i;
+          return;
+        }
+      }
+    }
+    final page = _pageAt(pos);
+    if (page == null) return;
+    final p = _toPage(page, pos);
+    final hit = nb.pages[page].elements.whereType<ShapeElement>().where((s) => s.hitTest(p, 8 / _scale)).lastOrNull;
+    _beginShapeGesture(e, hit == null ? _InkMode.shapeCreate : _InkMode.shapeMove, page);
+    _dragStart = p;
+    if (hit != null) {
+      _activeShape = hit;
+    } else {
+      final shape = ShapeElement.create(_shapeType, p, p, _color, _size);
+      _activeShape = shape;
+      nb.pages[page].elements = [...nb.pages[page].elements, shape];
+    }
+    _committed.value++;
+    setState(() {});
+  }
+
+  void _beginShapeGesture(PointerEvent e, _InkMode mode, int page) {
+    _start(e, mode);
+    _shapePage = page;
+    _gestureBefore = {};
+    _rememberBefore(page);
+  }
+
+  /// Sustituye la figura activa en su página (sin historial: lo cierra _onUp).
+  void _setActiveShape(ShapeElement next) {
+    final page = nb.pages[_shapePage!];
+    final old = _activeShape!;
+    page.elements = [for (final el in page.elements) identical(el, old) ? next : el];
+    _activeShape = next;
+    _committed.value++;
+  }
+
+  void _deactivateShape() {
+    if (_activeShape == null) return;
+    _activeShape = null;
+    _overlay.value++;
+    setState(() {});
+  }
+
+  /// Mantener el lápiz quieto ~0.6 s al final de un trazo lo convierte en figura.
+  void _armHold(Offset pos) {
+    _holdAnchor = pos;
+    _holdTimer?.cancel();
+    _holdTimer = Timer(const Duration(milliseconds: 600), _recognizeLive);
+  }
+
+  void _recognizeLive() {
+    final live = _live;
+    if (live == null || _mode != _InkMode.draw) return;
+    final shape = recognizeShape(live.points, live.color, math.max(1.0, live.size * 0.6));
+    if (shape == null) return;
+    final page = _livePage!;
+    _live = null;
+    _shapePage = page;
+    _gestureBefore = {};
+    _rememberBefore(page);
+    nb.pages[page].elements = [...nb.pages[page].elements, shape];
+    _activeShape = shape;
+    // Una línea reconocida sigue al lápiz por su extremo hasta soltar.
+    if (shape.type == ShapeType.line) {
+      _mode = _InkMode.shapeHandle;
+      _handle = 1;
+    } else {
+      _mode = _InkMode.ignore;
+    }
+    _committed.value++;
+    _overlay.value++;
+    setState(() {});
   }
 
   /// 1 dedo: desplaza. 2+: desplaza y hace zoom alrededor del centroide.
@@ -670,10 +825,11 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
           const SingleActivator(LogicalKeyboardKey.delete): _deleteSelection,
           const SingleActivator(LogicalKeyboardKey.backspace): _deleteSelection,
           const SingleActivator(LogicalKeyboardKey.escape): _clearSelection,
-          const SingleActivator(LogicalKeyboardKey.keyP): () => setState(() => _tool = Tool.pen),
-          const SingleActivator(LogicalKeyboardKey.keyH): () => setState(() => _tool = Tool.highlighter),
-          const SingleActivator(LogicalKeyboardKey.keyE): () => setState(() => _tool = Tool.eraser),
-          const SingleActivator(LogicalKeyboardKey.keyL): () => setState(() => _tool = Tool.lasso),
+          const SingleActivator(LogicalKeyboardKey.keyP): () => _setTool(Tool.pen),
+          const SingleActivator(LogicalKeyboardKey.keyH): () => _setTool(Tool.highlighter),
+          const SingleActivator(LogicalKeyboardKey.keyE): () => _setTool(Tool.eraser),
+          const SingleActivator(LogicalKeyboardKey.keyL): () => _setTool(Tool.lasso),
+          const SingleActivator(LogicalKeyboardKey.keyF): () => _setTool(Tool.shape),
         },
         child: Focus(
           autofocus: true,
@@ -726,10 +882,7 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
           tooltip: tip,
           isSelected: _tool == t,
           icon: Icon(icon),
-          onPressed: () => setState(() {
-            _tool = t;
-            if (t != Tool.lasso) _clearSelection();
-          }),
+          onPressed: () => _setTool(t),
         );
     return Material(
       elevation: 3,
@@ -760,6 +913,18 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
             toolBtn(Tool.highlighter, Icons.highlight, 'Resaltador (H)'),
             toolBtn(Tool.eraser, Icons.auto_fix_normal, 'Borrador (E)'),
             toolBtn(Tool.lasso, Icons.gesture, 'Lazo (L)'),
+            PopupMenuButton<ShapeType>(
+              tooltip: 'Figuras (F)',
+              icon: Icon(_shapeIcon(_shapeType), color: _tool == Tool.shape ? scheme.primary : null),
+              onSelected: (t) {
+                _shapeType = t;
+                _setTool(Tool.shape);
+              },
+              itemBuilder: (_) => [
+                for (final t in ShapeType.values)
+                  PopupMenuItem(value: t, child: ListTile(leading: Icon(_shapeIcon(t)), title: Text(t.label))),
+              ],
+            ),
             const SizedBox(width: 6),
             for (final c in _colors) _swatch(c, _color == c, () => setState(() => _color = c)),
             const SizedBox(width: 6),
@@ -773,7 +938,7 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
             const SizedBox(width: 6),
             IconButton(tooltip: 'Deshacer', icon: const Icon(Icons.undo), onPressed: _undo.isEmpty ? null : _undoAction),
             IconButton(tooltip: 'Rehacer', icon: const Icon(Icons.redo), onPressed: _redo.isEmpty ? null : _redoAction),
-            if (_clipboard.isNotEmpty)
+            if (_clipboard.strokes.isNotEmpty || _clipboard.elements.isNotEmpty)
               IconButton(tooltip: 'Pegar', icon: const Icon(Icons.content_paste), onPressed: _paste),
             PopupMenuButton<String>(
               tooltip: 'Más',
@@ -814,6 +979,22 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
       ),
     );
   }
+
+  void _setTool(Tool t) => setState(() {
+        _tool = t;
+        if (t != Tool.lasso) _clearSelection();
+        if (t != Tool.shape) _deactivateShape();
+      });
+
+  static IconData _shapeIcon(ShapeType t) => switch (t) {
+        ShapeType.line => Icons.horizontal_rule,
+        ShapeType.arrow => Icons.arrow_right_alt,
+        ShapeType.rect => Icons.crop_square,
+        ShapeType.ellipse => Icons.egg_outlined,
+        ShapeType.circle => Icons.circle_outlined,
+        ShapeType.triangle => Icons.change_history,
+        ShapeType.axes => Icons.add,
+      };
 
   Widget _swatch(Color c, bool selected, VoidCallback onTap) {
     final scheme = Theme.of(context).colorScheme;
@@ -869,17 +1050,14 @@ class _PagesPainter extends CustomPainter {
     canvas.translate(s._pan.dx, s._pan.dy);
     canvas.scale(s._scale);
     final visible = Rect.fromLTWH(-s._pan.dx / s._scale, -s._pan.dy / s._scale, size.width / s._scale, size.height / s._scale);
-    final hidden = s._sel.toSet();
+    final hidden = <Object>{...s._sel, ...s._selEls};
 
     if (s.nb.infinite) {
       final page = s.nb.pages.first;
       paintPattern(canvas, page.style.pattern, page.style.dark, visible, Offset.zero);
       canvas.drawPicture(_picture(0, hidden, () {
         final rec = ui.PictureRecorder();
-        final c = Canvas(rec);
-        for (final st in page.strokes) {
-          if (!hidden.contains(st)) paintStroke(c, st);
-        }
+        paintContent(Canvas(rec), page, hidden: hidden);
         return rec.endRecording();
       }));
       return;
@@ -905,19 +1083,20 @@ class _PagesPainter extends CustomPainter {
   }
 
   /// Picture cacheada por página; se regenera si cambian trazos, papel o selección.
-  ui.Picture _picture(int i, Set<Stroke> hidden, ui.Picture Function() build) {
+  ui.Picture _picture(int i, Set<Object> hidden, ui.Picture Function() build) {
     final page = s.nb.pages[i];
-    final hiddenKey = s._selPage == i ? s._sel : const <Stroke>[];
+    final hiddenKey = s._selPage == i ? s._selKey : const Object();
     final cached = s._pictureCache[page];
     if (cached != null &&
         identical(cached.$1, page.strokes) &&
-        identical(cached.$2, page.style) &&
-        identical(cached.$3, hiddenKey)) {
-      return cached.$4;
+        identical(cached.$2, page.elements) &&
+        identical(cached.$3, page.style) &&
+        identical(cached.$4, hiddenKey)) {
+      return cached.$5;
     }
-    cached?.$4.dispose();
+    cached?.$5.dispose();
     final pic = build();
-    s._pictureCache[page] = (page.strokes, page.style, hiddenKey, pic);
+    s._pictureCache[page] = (page.strokes, page.elements, page.style, hiddenKey, pic);
     return pic;
   }
 
@@ -973,6 +1152,9 @@ class _OverlayPainter extends CustomPainter {
       canvas.translate(a.dx + s._selDelta.dx, a.dy + s._selDelta.dy);
       canvas.scale(s._selScale);
       canvas.translate(-a.dx, -a.dy);
+      for (final el in s._selEls) {
+        paintElement(canvas, el);
+      }
       for (final st in s._sel) {
         paintStroke(canvas, st);
       }
@@ -986,6 +1168,14 @@ class _OverlayPainter extends CustomPainter {
       canvas.drawCircle(r.bottomRight, 7 / s._scale, Paint()..color = const Color(0xFF2F6FEB));
       canvas.drawCircle(r.bottomRight, 4 / s._scale, Paint()..color = Colors.white);
       canvas.restore();
+    }
+
+    if ((s._activeShape, s._shapePage) case (final shape?, final page?) when s._tool == Tool.shape) {
+      final o = s._pageOrigin(page);
+      for (final pt in shape.pts) {
+        canvas.drawCircle(pt + o, 6 / s._scale, Paint()..color = const Color(0xFF2F6FEB));
+        canvas.drawCircle(pt + o, 3.5 / s._scale, Paint()..color = Colors.white);
+      }
     }
   }
 
