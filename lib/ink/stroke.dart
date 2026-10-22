@@ -28,6 +28,9 @@ class Stroke {
   Path? _path;
   Rect _bounds = Rect.zero;
 
+  /// Terminado: el contorno se calcula una vez (al dibujarlo) y se cachea.
+  bool _done = false;
+
   Rect get bounds => _bounds.inflate(size / 2);
 
   void add(Offset p, double pressure) {
@@ -39,15 +42,23 @@ class Stroke {
     _path = null;
   }
 
-  void finish() {
-    _outline = _buildOutline(complete: true);
-    _path = _toPath(_outline!);
-  }
+  void finish() => _done = true;
 
   /// Polígono del contorno (también lo usa la exportación a PDF).
-  List<Offset> get outline => _outline ?? _buildOutline(complete: false);
+  /// Perezoso: cargar un cuaderno grande no calcula páginas que no se ven.
+  List<Offset> get outline {
+    if (_outline case final o?) return o;
+    final o = _buildOutline(complete: _done);
+    if (_done) _outline = o;
+    return o;
+  }
 
-  Path get path => _path ?? _toPath(outline);
+  Path get path {
+    if (_path case final p?) return p;
+    final p = _toPath(outline);
+    if (_done) _path = p;
+    return p;
+  }
 
   List<Offset> _buildOutline({required bool complete}) {
     final isPen = kind == StrokeKind.pen;

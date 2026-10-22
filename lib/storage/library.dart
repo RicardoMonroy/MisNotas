@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:archive/archive.dart';
@@ -71,28 +72,38 @@ class Library {
   }
 
   static Future<Notebook> load(File file) async {
-    final archive = ZipDecoder().decodeBytes(await file.readAsBytes());
-    final doc = archive.findFile('document.json');
-    if (doc == null) throw const FormatException('Archivo sin document.json');
-    final assets = {
-      for (final f in archive.files)
-        if (f.isFile && f.name.startsWith('assets/')) f.name.substring(7): f.content,
-    };
-    return Notebook.fromJson(jsonDecode(utf8.decode(doc.content)) as Map<String, dynamic>, assets);
+    final path = file.path;
+    // Descomprimir y decodificar JSON fuera del hilo de la interfaz.
+    final (json, assets) = await Isolate.run(() {
+      final archive = ZipDecoder().decodeBytes(File(path).readAsBytesSync());
+      final doc = archive.findFile('document.json');
+      if (doc == null) throw const FormatException('Archivo sin document.json');
+      final assets = {
+        for (final f in archive.files)
+          if (f.isFile && f.name.startsWith('assets/')) f.name.substring(7): f.content,
+      };
+      return (jsonDecode(utf8.decode(doc.content)) as Map<String, dynamic>, assets);
+    });
+    return Notebook.fromJson(json, assets);
   }
 
   /// Escribe en un temporal y renombra: si algo falla a medias, el archivo
   /// anterior queda intacto.
   static Future<void> save(File file, Notebook nb, {Uint8List? thumbnail}) async {
-    final archive = Archive()..add(ArchiveFile.string('document.json', jsonEncode(nb.toJson())));
-    if (thumbnail != null) archive.add(ArchiveFile.bytes('thumbnail.png', thumbnail));
+    // toJson aquí (los trazos tienen objetos nativos); codificar y comprimir en un isolate.
+    final json = nb.toJson();
     final assets = {for (final i in nb.images) i.id: i.bytes, ...nb.pdfs};
-    for (final img in assets.entries) {
-      archive.add(ArchiveFile.bytes('assets/${img.key}', img.value));
-    }
-    final tmp = File('${file.path}.tmp');
-    await tmp.writeAsBytes(ZipEncoder().encodeBytes(archive), flush: true);
-    await tmp.rename(file.path);
+    final path = file.path;
+    await Isolate.run(() {
+      final archive = Archive()..add(ArchiveFile.string('document.json', jsonEncode(json)));
+      if (thumbnail != null) archive.add(ArchiveFile.bytes('thumbnail.png', thumbnail));
+      for (final a in assets.entries) {
+        archive.add(ArchiveFile.bytes('assets/${a.key}', a.value));
+      }
+      final tmp = File('$path.tmp');
+      tmp.writeAsBytesSync(ZipEncoder().encodeBytes(archive), flush: true);
+      tmp.renameSync(path);
+    });
   }
 
   static Future<Uint8List?> thumbnail(File file) async {
