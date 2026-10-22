@@ -34,6 +34,10 @@ android {
             // TODO: Add your own signing config for the release build.
             // Signing with the debug keys for now, so `flutter run --release` works.
             signingConfig = signingConfigs.getByName("debug")
+            // R8 rompe los plugins que Dart llama por JNI (shared_preferences, pdfrx):
+            // renombra tipos de Kotlin de sus firmas. App personal: sin minificar.
+            isMinifyEnabled = false
+            isShrinkResources = false
         }
     }
 }
