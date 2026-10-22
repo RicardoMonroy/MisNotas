@@ -5,6 +5,7 @@ import 'dart:ui' as ui;
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/gestures.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -21,9 +22,9 @@ import '../storage/library.dart';
 import 'paper_sheet.dart';
 import 'text_dialog.dart';
 
-enum Tool { pen, highlighter, eraser, lasso, shape, text }
+enum Tool { pen, highlighter, eraser, lasso, shape, text, laser, fadeInk }
 
-enum _InkMode { draw, erase, lasso, selMove, selScale, shapeCreate, shapeHandle, shapeMove, textTap, ignore }
+enum _InkMode { draw, erase, lasso, selMove, selScale, shapeCreate, shapeHandle, shapeMove, textTap, laser, ignore }
 
 class EditorScreen extends StatefulWidget {
   const EditorScreen({super.key, required this.file, required this.notebook});
@@ -34,7 +35,7 @@ class EditorScreen extends StatefulWidget {
   State<EditorScreen> createState() => _EditorScreenState();
 }
 
-class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver {
+class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver, SingleTickerProviderStateMixin {
   static const _colors = [
     Color(0xFF1F2328),
     Color(0xFF2F6FEB),
@@ -107,6 +108,16 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
 
   var _pictureCache = Expando<(Object, Object, Object, Object, ui.Picture)>();
 
+  // Presentación: rastro del láser (pantalla) y tinta que se desvanece.
+  static const _laserLife = Duration(milliseconds: 900);
+  static const _fadeDelay = Duration(milliseconds: 2500);
+  static const _fadeLife = Duration(milliseconds: 700);
+  final List<(Offset, Duration)> _laser = [];
+  final List<(int, Stroke, Duration)> _fading = [];
+  late final Ticker _ticker = createTicker(_onTick);
+  final _clock = Stopwatch()..start();
+  bool _presenting = false;
+
   // Tableta gráfica (Hyprland).
   TabletMapMode _tabletMode = TabletMapMode.off;
   Rect? _tabletRegion; // en coordenadas de la vista
@@ -134,6 +145,7 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     RasterCache.instance.removeListener(_onRasterReady);
+    _ticker.dispose();
     _saveNow();
     _tabletPoll?.cancel();
     _tabletDebounce?.cancel();
@@ -417,6 +429,12 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
       return;
     }
 
+    if (_tool == Tool.laser) {
+      _start(e, _InkMode.laser);
+      _addLaser(pos);
+      return;
+    }
+
     if (_tool == Tool.shape) {
       _onShapeDown(e, pos);
       return;
@@ -472,7 +490,7 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
       kind: isHl ? StrokeKind.highlighter : StrokeKind.pen,
       hasPressure: _hasPressure(e),
     )..add(_toPage(page, pos), _pressure(e));
-    if (!isHl) _armHold(pos);
+    if (_tool == Tool.pen) _armHold(pos);
     _overlay.value++;
   }
 
@@ -500,6 +518,8 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
         final p = _toPage(_shapePage!, pos);
         _setActiveShape(_activeShape!.transformed(delta: p - _dragStart));
         _dragStart = p;
+      case _InkMode.laser:
+        _addLaser(pos);
       case _InkMode.ignore:
       case _InkMode.textTap:
         break;
@@ -529,7 +549,14 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
         final s = _live!..finish();
         _live = null;
         final page = _livePage!;
-        _commit(page, strokes: [...nb.pages[page].strokes, s]);
+        if (_tool == Tool.fadeInk) {
+          _fading.add((page, s, _clock.elapsed));
+          if (!_ticker.isActive) _ticker.start();
+        } else {
+          _commit(page, strokes: [...nb.pages[page].strokes, s]);
+        }
+      case _InkMode.laser:
+        break;
       case _InkMode.erase:
       case _InkMode.shapeCreate:
       case _InkMode.shapeHandle:
@@ -576,6 +603,25 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
     np.content = (strokes: kept, elements: keptEls);
     if (_activeShape != null && !keptEls.contains(_activeShape)) _activeShape = null;
     _committed.value++;
+  }
+
+  // ---------- Presentación ----------
+
+  void _addLaser(Offset screen) {
+    _laser.add((screen, _clock.elapsed));
+    if (!_ticker.isActive) _ticker.start();
+  }
+
+  void _onTick(Duration _) {
+    final now = _clock.elapsed;
+    _laser.removeWhere((p) => now - p.$2 > _laserLife);
+    _fading.removeWhere((f) => now - f.$3 > _fadeDelay + _fadeLife);
+    if (_laser.isEmpty && _fading.isEmpty) _ticker.stop();
+    _overlay.value++;
+  }
+
+  void _onHover(PointerHoverEvent e) {
+    if (_tool == Tool.laser && e.kind != PointerDeviceKind.touch) _addLaser(e.localPosition);
   }
 
   // ---------- Figuras ----------
@@ -919,6 +965,9 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
           const SingleActivator(LogicalKeyboardKey.keyL): () => _setTool(Tool.lasso),
           const SingleActivator(LogicalKeyboardKey.keyF): () => _setTool(Tool.shape),
           const SingleActivator(LogicalKeyboardKey.keyT): () => _setTool(Tool.text),
+          const SingleActivator(LogicalKeyboardKey.keyK): () => _setTool(Tool.laser),
+          const SingleActivator(LogicalKeyboardKey.keyG): () => _setTool(Tool.fadeInk),
+          const SingleActivator(LogicalKeyboardKey.f5): _togglePresenting,
         },
         child: Focus(
           autofocus: true,
@@ -938,6 +987,7 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
                         onPointerUp: _onUp,
                         onPointerCancel: _onUp,
                         onPointerSignal: _onSignal,
+                        onPointerHover: _onHover,
                         onPointerPanZoomStart: (_) => _lastPanZoomScale = 1,
                         onPointerPanZoomUpdate: (e) {
                           _pan += e.panDelta;
@@ -953,7 +1003,10 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
                         ),
                       ),
                     ),
-                    Positioned(top: 12, left: 12, right: 12, child: Center(child: _toolbar())),
+                    if (_presenting)
+                      Positioned(right: 16, bottom: 16, child: _presentationBar())
+                    else
+                      Positioned(top: 12, left: 12, right: 12, child: Center(child: _toolbar())),
                     if (_selPage != null && _mode == null) _selectionBar(),
                   ],
                 );
@@ -1003,6 +1056,8 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
             toolBtn(Tool.eraser, Icons.auto_fix_normal, 'Borrador (E)'),
             toolBtn(Tool.lasso, Icons.gesture, 'Lazo (L)'),
             toolBtn(Tool.text, Icons.title, 'Texto y fórmulas (T)'),
+            toolBtn(Tool.laser, Icons.highlight_alt, 'Puntero láser (K)'),
+            toolBtn(Tool.fadeInk, Icons.auto_awesome, 'Tinta temporal (G)'),
             PopupMenuButton<ShapeType>(
               tooltip: 'Figuras (F)',
               icon: Icon(_shapeIcon(_shapeType), color: _tool == Tool.shape ? scheme.primary : null),
@@ -1028,6 +1083,7 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
             const SizedBox(width: 6),
             IconButton(tooltip: 'Deshacer', icon: const Icon(Icons.undo), onPressed: _undo.isEmpty ? null : _undoAction),
             IconButton(tooltip: 'Rehacer', icon: const Icon(Icons.redo), onPressed: _redo.isEmpty ? null : _redoAction),
+            IconButton(tooltip: 'Modo presentación', icon: const Icon(Icons.co_present_outlined), onPressed: _togglePresenting),
             if (_clipboard.strokes.isNotEmpty || _clipboard.elements.isNotEmpty)
               IconButton(tooltip: 'Pegar', icon: const Icon(Icons.content_paste), onPressed: _paste),
             PopupMenuButton<String>(
@@ -1071,6 +1127,35 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
             ),
           ],
         ),
+      ),
+    );
+  }
+
+  void _togglePresenting() => setState(() {
+        _presenting = !_presenting;
+        _clearSelection();
+      });
+
+  /// Barra mínima del modo presentación (abajo a la derecha).
+  Widget _presentationBar() {
+    Widget tool(Tool t, IconData icon, String tip) =>
+        IconButton(tooltip: tip, isSelected: _tool == t, icon: Icon(icon), onPressed: () => _setTool(t));
+    return Material(
+      elevation: 3,
+      borderRadius: BorderRadius.circular(28),
+      color: Theme.of(context).colorScheme.surface.withValues(alpha: 0.92),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          tool(Tool.pen, Icons.edit, 'Pluma'),
+          tool(Tool.highlighter, Icons.highlight, 'Resaltador'),
+          tool(Tool.laser, Icons.highlight_alt, 'Puntero láser'),
+          tool(Tool.fadeInk, Icons.auto_awesome, 'Tinta temporal'),
+          tool(Tool.eraser, Icons.auto_fix_normal, 'Borrador'),
+          for (final c in _colors.take(4)) _swatch(c, _color == c, () => setState(() => _color = c)),
+          IconButton(tooltip: 'Deshacer', icon: const Icon(Icons.undo), onPressed: _undo.isEmpty ? null : _undoAction),
+          IconButton(tooltip: 'Salir de presentación (F5)', icon: const Icon(Icons.close_fullscreen), onPressed: _togglePresenting),
+        ],
       ),
     );
   }
@@ -1214,8 +1299,36 @@ class _OverlayPainter extends CustomPainter {
           ..color = const Color(0x592F6FEB),
       );
     }
+    final now = s._clock.elapsed;
+    for (var i = 1; i < s._laser.length; i++) {
+      final (a, ta) = s._laser[i - 1];
+      final (b, _) = s._laser[i];
+      final life = 1 - (now - ta).inMicroseconds / _EditorScreenState._laserLife.inMicroseconds;
+      if (life <= 0 || (b - a).distance > 120) continue;
+      canvas.drawLine(a, b, Paint()
+        ..color = Color.fromRGBO(255, 40, 40, 0.35 * life)
+        ..strokeWidth = 14 * life + 2
+        ..strokeCap = StrokeCap.round
+        ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 4));
+      canvas.drawLine(a, b, Paint()
+        ..color = Color.fromRGBO(255, 60, 60, life)
+        ..strokeWidth = 4 * life + 1
+        ..strokeCap = StrokeCap.round);
+    }
+
     canvas.translate(s._pan.dx, s._pan.dy);
     canvas.scale(s._scale);
+
+    for (final (page, st, t) in s._fading) {
+      final age = now - t - _EditorScreenState._fadeDelay;
+      final alpha = age.isNegative ? 1.0 : 1 - age.inMicroseconds / _EditorScreenState._fadeLife.inMicroseconds;
+      if (alpha <= 0) continue;
+      final o = s._pageOrigin(page);
+      canvas.save();
+      canvas.translate(o.dx, o.dy);
+      canvas.drawPath(st.path, Paint()..color = st.color.withValues(alpha: st.color.a * alpha));
+      canvas.restore();
+    }
 
     if (s._live case final live?) {
       final page = s._livePage!;

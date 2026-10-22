@@ -200,4 +200,22 @@ void main() {
     expect(img.rect, const Rect.fromLTWH(1, 2, 30, 40));
     expect(back.pages.first.elements.whereType<TextElement>().single.text, r'$x^2$');
   });
+
+  testWidgets('láser y tinta temporal no dejan trazos guardados', (tester) async {
+    tester.view.physicalSize = const Size(1600, 1200);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final nb = Notebook.create(infinite: false, style: const PaperStyle());
+    await tester.pumpWidget(MaterialApp(home: EditorScreen(file: File('/nonexistent/x.misnota'), notebook: nb)));
+
+    for (final tip in ['Puntero láser (K)', 'Tinta temporal (G)']) {
+      await tester.tap(find.byTooltip(tip));
+      await tester.pump();
+      final g = await tester.startGesture(const Offset(700, 500), kind: PointerDeviceKind.stylus);
+      await g.moveTo(const Offset(800, 560));
+      await g.up();
+      await tester.pump(const Duration(seconds: 4));
+      expect(nb.pages.first.strokes, isEmpty, reason: tip);
+    }
+  });
 }
