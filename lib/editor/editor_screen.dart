@@ -24,9 +24,23 @@ import 'paper_sheet.dart';
 import 'signatures.dart';
 import 'text_dialog.dart';
 
-enum Tool { pen, highlighter, eraser, lasso, shape, text, laser, fadeInk }
+enum Tool { pen, highlighter, eraser, lasso, shape, text, laser, fadeInk, hand }
 
-enum _InkMode { draw, erase, lasso, selMove, selScale, shapeCreate, shapeHandle, shapeMove, textTap, laser, instrMove, instrRotate, ignore }
+enum _InkMode {
+  draw,
+  erase,
+  lasso,
+  selMove,
+  selScale,
+  shapeCreate,
+  shapeHandle,
+  shapeMove,
+  textTap,
+  laser,
+  instrMove,
+  instrRotate,
+  ignore,
+}
 
 class EditorScreen extends StatefulWidget {
   const EditorScreen({super.key, required this.file, required this.notebook});
@@ -81,6 +95,7 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
   int? _livePage;
   Stroke? _live;
   List<Offset> _lasso = [];
+
   /// Contenido previo de las páginas que un gesto modifica en vivo (borrador, figuras).
   Map<int, PageContent>? _gestureBefore;
   Offset _dragStart = Offset.zero;
@@ -234,9 +249,7 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
     _fitted = true;
     if (nb.infinite) {
       _scale = 1;
-      _pan = nb.pages.first.style.pattern == PaperPattern.cartesian
-          ? size.center(Offset.zero)
-          : const Offset(48, 96);
+      _pan = nb.pages.first.style.pattern == PaperPattern.cartesian ? size.center(Offset.zero) : const Offset(48, 96);
     } else {
       final w = _pageRects.first.width;
       _scale = ((size.width - 32) / w).clamp(0.2, 2.0);
@@ -318,11 +331,11 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
   Offset get _selAnchor => _selBounds.topLeft;
 
   Rect get _selRectNow => Rect.fromLTWH(
-        _selAnchor.dx + _selDelta.dx,
-        _selAnchor.dy + _selDelta.dy,
-        _selBounds.width * _selScale,
-        _selBounds.height * _selScale,
-      );
+    _selAnchor.dx + _selDelta.dx,
+    _selAnchor.dy + _selDelta.dy,
+    _selBounds.width * _selScale,
+    _selBounds.height * _selScale,
+  );
 
   void _select(int page, List<Stroke> strokes, [List<PageElement> elements = const []]) {
     final empty = strokes.isEmpty && elements.isEmpty;
@@ -334,8 +347,10 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
     _selScale = 1;
     _selBounds = empty
         ? Rect.zero
-        : [for (final s in strokes) s.bounds, for (final e in elements) e.bounds]
-            .reduce((a, b) => a.expandToInclude(b));
+        : [
+            for (final s in strokes) s.bounds,
+            for (final e in elements) e.bounds,
+          ].reduce((a, b) => a.expandToInclude(b));
     _committed.value++;
     _overlay.value++;
     setState(() {});
@@ -352,23 +367,19 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
     final sm = {for (final s in _sel) s: fs(s)};
     final em = {for (final e in _selEls) e: fe(e)};
     final p = nb.pages[page];
-    _commit(
-      page,
-      strokes: [for (final s in p.strokes) sm[s] ?? s],
-      elements: [for (final e in p.elements) em[e] ?? e],
-    );
+    _commit(page, strokes: [for (final s in p.strokes) sm[s] ?? s], elements: [for (final e in p.elements) em[e] ?? e]);
     _select(page, sm.values.toList(), em.values.toList());
   }
 
   void _applySelectionTransform() => _replaceSelection(
-        (s) => s.transformed(delta: _selDelta, scale: _selScale, anchor: _selAnchor),
-        (e) => e.transformed(delta: _selDelta, scale: _selScale, anchor: _selAnchor),
-      );
+    (s) => s.transformed(delta: _selDelta, scale: _selScale, anchor: _selAnchor),
+    (e) => e.transformed(delta: _selDelta, scale: _selScale, anchor: _selAnchor),
+  );
 
   void _recolorSelection(Color c) => _replaceSelection(
-        (s) => s.transformed(color: s.kind == StrokeKind.highlighter ? c.withValues(alpha: 0.35) : c),
-        (e) => e.transformed(color: c),
-      );
+    (s) => s.transformed(color: s.kind == StrokeKind.highlighter ? c.withValues(alpha: 0.35) : c),
+    (e) => e.transformed(color: c),
+  );
 
   void _deleteSelection() {
     if (_selPage == null) return;
@@ -393,8 +404,10 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
     final (:strokes, :elements) = _clipboard;
     if (strokes.isEmpty && elements.isEmpty) return;
     final page = _currentPage;
-    final bounds = [for (final s in strokes) s.bounds, for (final e in elements) e.bounds]
-        .reduce((a, b) => a.expandToInclude(b));
+    final bounds = [
+      for (final s in strokes) s.bounds,
+      for (final e in elements) e.bounds,
+    ].reduce((a, b) => a.expandToInclude(b));
     final delta = _toPage(page, _viewSize.center(Offset.zero)) - bounds.center;
     final ps = [for (final s in strokes) s.transformed(delta: delta)];
     final pe = [for (final e in elements) e.transformed(delta: delta)];
@@ -405,8 +418,12 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
 
   // ---------- Entrada ----------
 
+  /// Mantener Espacio desplaza el lienzo con cualquier herramienta (escritorio).
+  bool get _spaceHeld => HardwareKeyboard.instance.logicalKeysPressed.contains(LogicalKeyboardKey.space);
+
   bool _isPanPointer(PointerDownEvent e) =>
       (e.kind == PointerDeviceKind.touch && !_fingerDraws) ||
+      (e.kind != PointerDeviceKind.touch && _spaceHeld) ||
       (e.kind == PointerDeviceKind.mouse && e.buttons & (kMiddleMouseButton | kSecondaryMouseButton) != 0);
 
   bool _isEraserEvent(PointerEvent e) =>
@@ -425,7 +442,9 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
 
   void _onDown(PointerDownEvent e) {
     final inst = _instrument;
-    if (inst != null && _isPanPointer(e) && _panPointers.isEmpty &&
+    if (inst != null &&
+        _isPanPointer(e) &&
+        _panPointers.isEmpty &&
         (_instrPointers.isNotEmpty || inst.contains(_toWorld(e.localPosition)))) {
       _instrPointers[e.pointer] = e.localPosition;
       return;
@@ -481,21 +500,30 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
       return;
     }
 
-    if (_tool == Tool.lasso) {
-      if (_selPage != null) {
-        final p = _toPage(_selPage!, pos);
-        final r = _selRectNow;
-        if ((p - r.bottomRight).distance <= 18 / _scale) {
-          _start(e, _InkMode.selScale);
-          return;
-        }
-        if (r.inflate(6 / _scale).contains(p)) {
+    if (_tool == Tool.hand) {
+      if (_startSelectionDrag(e, pos)) return;
+      // Objeto bajo el puntero: seleccionarlo y moverlo. Si no hay nada, desplazar.
+      final page = _pageAt(pos);
+      if (page != null) {
+        final p = _toPage(page, pos);
+        final tol = 8 / _scale;
+        final np = nb.pages[page];
+        final stroke = np.strokes.where((s) => s.hitTest(p, tol)).lastOrNull;
+        final el = stroke == null ? np.elements.where((x) => x.hitTest(p, tol)).lastOrNull : null;
+        if (stroke != null || el != null) {
+          _select(page, [?stroke], [?el]);
           _start(e, _InkMode.selMove);
           _dragStart = p;
           return;
         }
-        _clearSelection();
       }
+      _clearSelection();
+      _panPointers[e.pointer] = pos;
+      return;
+    }
+
+    if (_tool == Tool.lasso) {
+      if (_startSelectionDrag(e, pos)) return;
       final page = _pageAt(pos);
       if (page == null) return;
       _start(e, _InkMode.lasso);
@@ -525,6 +553,25 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
     )..add(_inkPos(page, pos), _pressure(e));
     if (_tool == Tool.pen && _snapEdge == null) _armHold(pos);
     _overlay.value++;
+  }
+
+  /// Arrastre sobre la selección actual: manija = escalar, dentro = mover.
+  /// Fuera de ella, la descarta y devuelve false.
+  bool _startSelectionDrag(PointerDownEvent e, Offset pos) {
+    if (_selPage == null) return false;
+    final p = _toPage(_selPage!, pos);
+    final r = _selRectNow;
+    if ((p - r.bottomRight).distance <= 18 / _scale) {
+      _start(e, _InkMode.selScale);
+      return true;
+    }
+    if (r.inflate(6 / _scale).contains(p)) {
+      _start(e, _InkMode.selMove);
+      _dragStart = p;
+      return true;
+    }
+    _clearSelection();
+    return false;
   }
 
   void _start(PointerEvent e, _InkMode mode) {
@@ -611,7 +658,12 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
       case _InkMode.ignore:
         final before = _gestureBefore;
         _gestureBefore = null;
-        if (before != null && before.entries.any((e) => !identical(e.value.elements, nb.pages[e.key].elements) || !identical(e.value.strokes, nb.pages[e.key].strokes))) {
+        if (before != null &&
+            before.entries.any(
+              (e) =>
+                  !identical(e.value.elements, nb.pages[e.key].elements) ||
+                  !identical(e.value.strokes, nb.pages[e.key].strokes),
+            )) {
           _pushHistory(before);
         }
       case _InkMode.textTap:
@@ -657,9 +709,8 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
   Offset _toScreen(Offset world) => world * _scale + _pan;
 
   /// Posición de tinta en coordenadas de página; ajustada al borde del instrumento.
-  Offset _inkPos(int page, Offset screen) => _snapEdge == null
-      ? _toPage(page, screen)
-      : Instrument.project(_toWorld(screen), _snapEdge!) - _pageOrigin(page);
+  Offset _inkPos(int page, Offset screen) =>
+      _snapEdge == null ? _toPage(page, screen) : Instrument.project(_toWorld(screen), _snapEdge!) - _pageOrigin(page);
 
   /// Imanta a múltiplos de 15° cuando está a menos de 2°.
   static double _snapAngle(double a) {
@@ -686,10 +737,10 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
   }
 
   void _showInstrument(InstrumentType? type) => setState(() {
-        _instrument = type == null ? null : Instrument(type, _toWorld(_viewSize.center(Offset.zero)));
-        _instrPointers.clear();
-        _overlay.value++;
-      });
+    _instrument = type == null ? null : Instrument(type, _toWorld(_viewSize.center(Offset.zero)));
+    _instrPointers.clear();
+    _overlay.value++;
+  });
 
   // ---------- Presentación ----------
 
@@ -798,8 +849,7 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
   /// 1 dedo: desplaza. 2+: desplaza y hace zoom alrededor del centroide.
   void _onPanPointerMove(int pointer, Offset pos) {
     Offset centroid(Iterable<Offset> ps) => ps.reduce((a, b) => a + b) / ps.length.toDouble();
-    double spread(Iterable<Offset> ps, Offset c) =>
-        ps.map((p) => (p - c).distance).reduce((a, b) => a + b) / ps.length;
+    double spread(Iterable<Offset> ps, Offset c) => ps.map((p) => (p - c).distance).reduce((a, b) => a + b) / ps.length;
 
     final before = _panPointers.values.toList();
     _panPointers[pointer] = pos;
@@ -844,7 +894,13 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
       await RasterCache.instance.ensure(t);
       _commit(page, elements: [...els, t]);
     } else if (result.text.trim().isEmpty) {
-      _commit(page, elements: [for (final e in els) if (!identical(e, existing)) e]);
+      _commit(
+        page,
+        elements: [
+          for (final e in els)
+            if (!identical(e, existing)) e,
+        ],
+      );
     } else {
       final t = existing.copyWith(text: result.text, fontSize: result.fontSize);
       await RasterCache.instance.ensure(t);
@@ -864,7 +920,13 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
   Future<void> _insertNote() async {
     final result = await showTextDialog(context, text: '', fontSize: 14, color: const Color(0xFF1F2328));
     if (result == null || result.text.trim().isEmpty) return;
-    final t = TextElement(pos: Offset.zero, text: result.text, fontSize: result.fontSize, color: const Color(0xFF1F2328), note: true);
+    final t = TextElement(
+      pos: Offset.zero,
+      text: result.text,
+      fontSize: result.fontSize,
+      color: const Color(0xFF1F2328),
+      note: true,
+    );
     await RasterCache.instance.ensure(t);
     _addCentered((c) => t.transformed(delta: c - t.size.center(Offset.zero)));
   }
@@ -877,9 +939,7 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
     final b = strokesBounds(sig);
     final k = 50 * mm / b.width;
     final c = _toPage(page, _viewSize.center(Offset.zero));
-    final placed = [
-      for (final s in sig) s.transformed(scale: k, anchor: b.center, delta: c - b.center),
-    ];
+    final placed = [for (final s in sig) s.transformed(scale: k, anchor: b.center, delta: c - b.center)];
     _commit(page, strokes: [...nb.pages[page].strokes, ...placed]);
     _setTool(Tool.lasso);
     _select(page, placed);
@@ -903,14 +963,31 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
       final w = math.min(maxW, img.width.toDouble());
       final h = w * img.height / img.width;
       img.dispose();
-      _addCentered((c) => ImageElement(
-            id: ImageElement.newId(),
-            bytes: bytes,
-            rect: Rect.fromCenter(center: c, width: w, height: h),
-          ));
+      _addCentered(
+        (c) => ImageElement(
+          id: ImageElement.newId(),
+          bytes: bytes,
+          rect: Rect.fromCenter(center: c, width: w, height: h),
+        ),
+      );
     } catch (e) {
       if (mounted) _snack('No se pudo insertar la imagen: $e');
     }
+  }
+
+  void _clearPage() {
+    final page = _currentPage;
+    final np = nb.pages[page];
+    if (np.strokes.isEmpty && np.elements.isEmpty) return;
+    _clearSelection();
+    _activeShape = null;
+    _commit(page, strokes: [], elements: []);
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(nb.infinite ? 'Lienzo borrado' : 'Página ${page + 1} borrada'),
+        action: SnackBarAction(label: 'Deshacer', onPressed: _undoAction),
+      ),
+    );
   }
 
   // ---------- Páginas y menú ----------
@@ -1032,12 +1109,9 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
       // la vista ocupa toda la ventana y basta un factor.
       final k = win.width / _viewSize.width;
       final top = win.height - _viewSize.height * k;
-      await mapper.apply(Rect.fromLTWH(
-        win.left + region.left * k,
-        win.top + top + region.top * k,
-        region.width * k,
-        region.height * k,
-      ));
+      await mapper.apply(
+        Rect.fromLTWH(win.left + region.left * k, win.top + top + region.top * k, region.width * k, region.height * k),
+      );
       if (region != _tabletRegion) {
         _tabletRegion = region;
         _overlay.value++;
@@ -1074,6 +1148,7 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
           const SingleActivator(LogicalKeyboardKey.keyP): () => _setTool(Tool.pen),
           const SingleActivator(LogicalKeyboardKey.keyH): () => _setTool(Tool.highlighter),
           const SingleActivator(LogicalKeyboardKey.keyE): () => _setTool(Tool.eraser),
+          const SingleActivator(LogicalKeyboardKey.keyV): () => _setTool(Tool.hand),
           const SingleActivator(LogicalKeyboardKey.keyL): () => _setTool(Tool.lasso),
           const SingleActivator(LogicalKeyboardKey.keyF): () => _setTool(Tool.shape),
           const SingleActivator(LogicalKeyboardKey.keyT): () => _setTool(Tool.text),
@@ -1095,26 +1170,29 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
                 return Stack(
                   children: [
                     Positioned.fill(
-                      child: Listener(
-                        behavior: HitTestBehavior.opaque,
-                        onPointerDown: _onDown,
-                        onPointerMove: _onMove,
-                        onPointerUp: _onUp,
-                        onPointerCancel: _onUp,
-                        onPointerSignal: _onSignal,
-                        onPointerHover: _onHover,
-                        onPointerPanZoomStart: (_) => _lastPanZoomScale = 1,
-                        onPointerPanZoomUpdate: (e) {
-                          _pan += e.panDelta;
-                          _zoomAround(e.localPosition, e.scale / _lastPanZoomScale);
-                          _lastPanZoomScale = e.scale;
-                        },
-                        child: Stack(
-                          fit: StackFit.expand,
-                          children: [
-                            RepaintBoundary(child: CustomPaint(painter: _PagesPainter(this))),
-                            RepaintBoundary(child: CustomPaint(painter: _OverlayPainter(this))),
-                          ],
+                      child: MouseRegion(
+                        cursor: _tool == Tool.hand ? SystemMouseCursors.grab : SystemMouseCursors.precise,
+                        child: Listener(
+                          behavior: HitTestBehavior.opaque,
+                          onPointerDown: _onDown,
+                          onPointerMove: _onMove,
+                          onPointerUp: _onUp,
+                          onPointerCancel: _onUp,
+                          onPointerSignal: _onSignal,
+                          onPointerHover: _onHover,
+                          onPointerPanZoomStart: (_) => _lastPanZoomScale = 1,
+                          onPointerPanZoomUpdate: (e) {
+                            _pan += e.panDelta;
+                            _zoomAround(e.localPosition, e.scale / _lastPanZoomScale);
+                            _lastPanZoomScale = e.scale;
+                          },
+                          child: Stack(
+                            fit: StackFit.expand,
+                            children: [
+                              RepaintBoundary(child: CustomPaint(painter: _PagesPainter(this))),
+                              RepaintBoundary(child: CustomPaint(painter: _OverlayPainter(this))),
+                            ],
+                          ),
                         ),
                       ),
                     ),
@@ -1135,12 +1213,8 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
 
   Widget _toolbar() {
     final scheme = Theme.of(context).colorScheme;
-    Widget toolBtn(Tool t, IconData icon, String tip) => IconButton(
-          tooltip: tip,
-          isSelected: _tool == t,
-          icon: Icon(icon),
-          onPressed: () => _setTool(t),
-        );
+    Widget toolBtn(Tool t, IconData icon, String tip) =>
+        IconButton(tooltip: tip, isSelected: _tool == t, icon: Icon(icon), onPressed: () => _setTool(t));
     return Material(
       elevation: 3,
       borderRadius: BorderRadius.circular(28),
@@ -1168,7 +1242,8 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
             ),
             toolBtn(Tool.pen, Icons.edit, 'Pluma (P)'),
             toolBtn(Tool.highlighter, Icons.highlight, 'Resaltador (H)'),
-            toolBtn(Tool.eraser, Icons.auto_fix_normal, 'Borrador (E)'),
+            toolBtn(Tool.hand, Icons.pan_tool_outlined, 'Mover (V) · Espacio para desplazar'),
+            _eraserButton(scheme),
             toolBtn(Tool.lasso, Icons.gesture, 'Lazo (L)'),
             toolBtn(Tool.text, Icons.title, 'Texto y fórmulas (T)'),
             PopupMenuButton<String>(
@@ -1192,7 +1267,10 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
               },
               itemBuilder: (_) => [
                 for (final t in ShapeType.values)
-                  PopupMenuItem(value: t, child: ListTile(leading: Icon(_shapeIcon(t)), title: Text(t.label))),
+                  PopupMenuItem(
+                    value: t,
+                    child: ListTile(leading: Icon(_shapeIcon(t)), title: Text(t.label)),
+                  ),
               ],
             ),
             const SizedBox(width: 6),
@@ -1206,9 +1284,17 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
                 onPressed: () => setState(() => _size = s),
               ),
             const SizedBox(width: 6),
-            IconButton(tooltip: 'Deshacer', icon: const Icon(Icons.undo), onPressed: _undo.isEmpty ? null : _undoAction),
+            IconButton(
+              tooltip: 'Deshacer',
+              icon: const Icon(Icons.undo),
+              onPressed: _undo.isEmpty ? null : _undoAction,
+            ),
             IconButton(tooltip: 'Rehacer', icon: const Icon(Icons.redo), onPressed: _redo.isEmpty ? null : _redoAction),
-            IconButton(tooltip: 'Modo presentación', icon: const Icon(Icons.co_present_outlined), onPressed: _togglePresenting),
+            IconButton(
+              tooltip: 'Modo presentación',
+              icon: const Icon(Icons.co_present_outlined),
+              onPressed: _togglePresenting,
+            ),
             if (_clipboard.strokes.isNotEmpty || _clipboard.elements.isNotEmpty)
               IconButton(tooltip: 'Pegar', icon: const Icon(Icons.content_paste), onPressed: _paste),
             PopupMenuButton<String>(
@@ -1229,21 +1315,48 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
                 _ => null,
               },
               itemBuilder: (_) => [
-                const PopupMenuItem(value: 'paper', child: ListTile(leading: Icon(Icons.grid_on), title: Text('Papel…'))),
+                const PopupMenuItem(
+                  value: 'paper',
+                  child: ListTile(leading: Icon(Icons.grid_on), title: Text('Papel…')),
+                ),
                 if (!nb.infinite) ...[
-                  const PopupMenuItem(value: 'add', child: ListTile(leading: Icon(Icons.note_add_outlined), title: Text('Añadir página'))),
+                  const PopupMenuItem(
+                    value: 'add',
+                    child: ListTile(leading: Icon(Icons.note_add_outlined), title: Text('Añadir página')),
+                  ),
                   if (nb.pages.length > 1)
-                    const PopupMenuItem(value: 'delete', child: ListTile(leading: Icon(Icons.delete_outline), title: Text('Eliminar página'))),
+                    const PopupMenuItem(
+                      value: 'delete',
+                      child: ListTile(leading: Icon(Icons.delete_outline), title: Text('Eliminar página')),
+                    ),
                 ],
-                const PopupMenuItem(value: 'image', child: ListTile(leading: Icon(Icons.add_photo_alternate_outlined), title: Text('Insertar imagen'))),
-                const PopupMenuItem(value: 'sticker', child: ListTile(leading: Icon(Icons.emoji_emotions_outlined), title: Text('Insertar sticker'))),
-                const PopupMenuItem(value: 'note', child: ListTile(leading: Icon(Icons.sticky_note_2_outlined), title: Text('Nota adhesiva'))),
-                const PopupMenuItem(value: 'sign', child: ListTile(leading: Icon(Icons.draw_outlined), title: Text('Firmar…'))),
+                const PopupMenuItem(
+                  value: 'image',
+                  child: ListTile(leading: Icon(Icons.add_photo_alternate_outlined), title: Text('Insertar imagen')),
+                ),
+                const PopupMenuItem(
+                  value: 'sticker',
+                  child: ListTile(leading: Icon(Icons.emoji_emotions_outlined), title: Text('Insertar sticker')),
+                ),
+                const PopupMenuItem(
+                  value: 'note',
+                  child: ListTile(leading: Icon(Icons.sticky_note_2_outlined), title: Text('Nota adhesiva')),
+                ),
+                const PopupMenuItem(
+                  value: 'sign',
+                  child: ListTile(leading: Icon(Icons.draw_outlined), title: Text('Firmar…')),
+                ),
                 const PopupMenuDivider(),
-                const PopupMenuItem(value: 'pdf', child: ListTile(leading: Icon(Icons.picture_as_pdf_outlined), title: Text('Exportar PDF'))),
+                const PopupMenuItem(
+                  value: 'pdf',
+                  child: ListTile(leading: Icon(Icons.picture_as_pdf_outlined), title: Text('Exportar PDF')),
+                ),
                 PopupMenuItem(
                   value: 'png',
-                  child: ListTile(leading: const Icon(Icons.image_outlined), title: Text(nb.infinite ? 'Exportar PNG' : 'Exportar página como PNG')),
+                  child: ListTile(
+                    leading: const Icon(Icons.image_outlined),
+                    title: Text(nb.infinite ? 'Exportar PNG' : 'Exportar página como PNG'),
+                  ),
                 ),
                 CheckedPopupMenuItem(value: 'finger', checked: _fingerDraws, child: const Text('Dibujar con el dedo')),
                 if (TabletMapper.supported) ...[
@@ -1260,10 +1373,30 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
     );
   }
 
+  /// Borrador: elegir la herramienta o borrar toda la página.
+  Widget _eraserButton(ColorScheme scheme) => PopupMenuButton<String>(
+    tooltip: 'Borrador (E)',
+    icon: Icon(Icons.auto_fix_normal, color: _tool == Tool.eraser ? scheme.primary : null),
+    onSelected: (v) => v == 'all' ? _clearPage() : _setTool(Tool.eraser),
+    itemBuilder: (_) => [
+      const PopupMenuItem(
+        value: 'tool',
+        child: ListTile(leading: Icon(Icons.auto_fix_normal), title: Text('Borrar trazos que toco')),
+      ),
+      PopupMenuItem(
+        value: 'all',
+        child: ListTile(
+          leading: const Icon(Icons.delete_sweep_outlined),
+          title: Text(nb.infinite ? 'Borrar todo el lienzo' : 'Borrar toda la página'),
+        ),
+      ),
+    ],
+  );
+
   void _togglePresenting() => setState(() {
-        _presenting = !_presenting;
-        _clearSelection();
-      });
+    _presenting = !_presenting;
+    _clearSelection();
+  });
 
   /// Barra mínima del modo presentación (abajo a la derecha).
   Widget _presentationBar() {
@@ -1280,30 +1413,35 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
           tool(Tool.highlighter, Icons.highlight, 'Resaltador'),
           tool(Tool.laser, Icons.highlight_alt, 'Puntero láser'),
           tool(Tool.fadeInk, Icons.auto_awesome, 'Tinta temporal'),
-          tool(Tool.eraser, Icons.auto_fix_normal, 'Borrador'),
+          tool(Tool.hand, Icons.pan_tool_outlined, 'Mover'),
+          _eraserButton(Theme.of(context).colorScheme),
           for (final c in _colors.take(4)) _swatch(c, _color == c, () => setState(() => _color = c)),
           IconButton(tooltip: 'Deshacer', icon: const Icon(Icons.undo), onPressed: _undo.isEmpty ? null : _undoAction),
-          IconButton(tooltip: 'Salir de presentación (F5)', icon: const Icon(Icons.close_fullscreen), onPressed: _togglePresenting),
+          IconButton(
+            tooltip: 'Salir de presentación (F5)',
+            icon: const Icon(Icons.close_fullscreen),
+            onPressed: _togglePresenting,
+          ),
         ],
       ),
     );
   }
 
   void _setTool(Tool t) => setState(() {
-        _tool = t;
-        if (t != Tool.lasso) _clearSelection();
-        if (t != Tool.shape) _deactivateShape();
-      });
+    _tool = t;
+    if (t != Tool.lasso && t != Tool.hand) _clearSelection();
+    if (t != Tool.shape) _deactivateShape();
+  });
 
   static IconData _shapeIcon(ShapeType t) => switch (t) {
-        ShapeType.line => Icons.horizontal_rule,
-        ShapeType.arrow => Icons.arrow_right_alt,
-        ShapeType.rect => Icons.crop_square,
-        ShapeType.ellipse => Icons.egg_outlined,
-        ShapeType.circle => Icons.circle_outlined,
-        ShapeType.triangle => Icons.change_history,
-        ShapeType.axes => Icons.add,
-      };
+    ShapeType.line => Icons.horizontal_rule,
+    ShapeType.arrow => Icons.arrow_right_alt,
+    ShapeType.rect => Icons.crop_square,
+    ShapeType.ellipse => Icons.egg_outlined,
+    ShapeType.circle => Icons.circle_outlined,
+    ShapeType.triangle => Icons.change_history,
+    ShapeType.axes => Icons.add,
+  };
 
   Widget _swatch(Color c, bool selected, VoidCallback onTap) {
     final scheme = Theme.of(context).colorScheme;
@@ -1358,17 +1496,24 @@ class _PagesPainter extends CustomPainter {
   void paint(Canvas canvas, Size size) {
     canvas.translate(s._pan.dx, s._pan.dy);
     canvas.scale(s._scale);
-    final visible = Rect.fromLTWH(-s._pan.dx / s._scale, -s._pan.dy / s._scale, size.width / s._scale, size.height / s._scale);
+    final visible = Rect.fromLTWH(
+      -s._pan.dx / s._scale,
+      -s._pan.dy / s._scale,
+      size.width / s._scale,
+      size.height / s._scale,
+    );
     final hidden = <Object>{...s._sel, ...s._selEls};
 
     if (s.nb.infinite) {
       final page = s.nb.pages.first;
       paintPattern(canvas, page.style.pattern, page.style.dark, visible, Offset.zero);
-      canvas.drawPicture(_picture(0, hidden, () {
-        final rec = ui.PictureRecorder();
-        paintContent(Canvas(rec), page, hidden: hidden);
-        return rec.endRecording();
-      }));
+      canvas.drawPicture(
+        _picture(0, hidden, () {
+          final rec = ui.PictureRecorder();
+          paintContent(Canvas(rec), page, hidden: hidden);
+          return rec.endRecording();
+        }),
+      );
       return;
     }
 
@@ -1382,14 +1527,14 @@ class _PagesPainter extends CustomPainter {
       canvas.save();
       canvas.translate(r.left, r.top);
       final page = s.nb.pages[i];
-      final bg = page.pdf == null
-          ? null
-          : RasterCache.instance.pdfPage(s.nb, page.pdf!, s._scale * s._dpr);
-      canvas.drawPicture(_picture(i, hidden, () {
-        final rec = ui.PictureRecorder();
-        paintPage(Canvas(rec), page, hidden: hidden, background: bg);
-        return rec.endRecording();
-      }));
+      final bg = page.pdf == null ? null : RasterCache.instance.pdfPage(s.nb, page.pdf!, s._scale * s._dpr);
+      canvas.drawPicture(
+        _picture(i, hidden, () {
+          final rec = ui.PictureRecorder();
+          paintPage(Canvas(rec), page, hidden: hidden, background: bg);
+          return rec.endRecording();
+        }),
+      );
       canvas.restore();
     }
   }
@@ -1437,15 +1582,23 @@ class _OverlayPainter extends CustomPainter {
       final (b, _) = s._laser[i];
       final life = 1 - (now - ta).inMicroseconds / _EditorScreenState._laserLife.inMicroseconds;
       if (life <= 0 || (b - a).distance > 120) continue;
-      canvas.drawLine(a, b, Paint()
-        ..color = Color.fromRGBO(255, 40, 40, 0.35 * life)
-        ..strokeWidth = 14 * life + 2
-        ..strokeCap = StrokeCap.round
-        ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 4));
-      canvas.drawLine(a, b, Paint()
-        ..color = Color.fromRGBO(255, 60, 60, life)
-        ..strokeWidth = 4 * life + 1
-        ..strokeCap = StrokeCap.round);
+      canvas.drawLine(
+        a,
+        b,
+        Paint()
+          ..color = Color.fromRGBO(255, 40, 40, 0.35 * life)
+          ..strokeWidth = 14 * life + 2
+          ..strokeCap = StrokeCap.round
+          ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 4),
+      );
+      canvas.drawLine(
+        a,
+        b,
+        Paint()
+          ..color = Color.fromRGBO(255, 60, 60, life)
+          ..strokeWidth = 4 * life + 1
+          ..strokeCap = StrokeCap.round,
+      );
     }
 
     canvas.translate(s._pan.dx, s._pan.dy);

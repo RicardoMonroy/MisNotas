@@ -277,4 +277,44 @@ void main() {
     expect(back.single.single.points.last.dx, 30);
     expect(File('${dir.path}/.misnotas/firmas.json').existsSync(), isTrue);
   });
+
+  testWidgets('Mover: arrastra objetos, desplaza en vacío; borrar página se deshace', (tester) async {
+    tester.view.physicalSize = const Size(1600, 1200);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final nb = Notebook.create(infinite: false, style: const PaperStyle());
+    await tester.pumpWidget(MaterialApp(home: EditorScreen(file: File('/nonexistent/x.misnota'), notebook: nb)));
+
+    final d = await tester.startGesture(const Offset(700, 500), kind: PointerDeviceKind.stylus);
+    await d.moveTo(const Offset(800, 500));
+    await d.up();
+    await tester.pump();
+    final before = nb.pages.first.strokes.single.points.first;
+
+    await tester.tap(find.byTooltip('Mover (V) · Espacio para desplazar'));
+    await tester.pump();
+    final m = await tester.startGesture(const Offset(750, 500), kind: PointerDeviceKind.mouse);
+    await m.moveTo(const Offset(750, 600));
+    await m.up();
+    await tester.pump();
+    final moved = nb.pages.first.strokes.single.points.first;
+    expect(moved.dy, greaterThan(before.dy + 10));
+    expect(moved.dx, closeTo(before.dx, 0.01));
+
+    // En vacío desplaza la vista: no cambia el contenido.
+    final pan = await tester.startGesture(const Offset(400, 900), kind: PointerDeviceKind.mouse);
+    await pan.moveTo(const Offset(400, 700));
+    await pan.up();
+    await tester.pump();
+    expect(nb.pages.first.strokes.single.points.first, moved);
+
+    await tester.tap(find.byTooltip('Borrador (E)'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Borrar toda la página'));
+    await tester.pumpAndSettle();
+    expect(nb.pages.first.strokes, isEmpty);
+    await tester.tap(find.byTooltip('Deshacer'));
+    await tester.pump();
+    expect(nb.pages.first.strokes, hasLength(1));
+  });
 }
