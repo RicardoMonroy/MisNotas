@@ -115,10 +115,11 @@ class _LibraryScreenState extends State<LibraryScreen> {
       return _refresh();
     }
     final infinite = choice == 'infinite';
-    final name = await _askName(infinite ? 'Nuevo lienzo' : 'Nuevo cuaderno', infinite ? 'Lienzo' : 'Cuaderno');
-    if (name == null) return;
+    final created = await _askNew(infinite);
+    if (created == null) return;
+    final (name, style) = created;
     final file = Library.freeNotebookFile(_dir!, name);
-    final nb = Notebook.create(infinite: infinite, style: const PaperStyle());
+    final nb = Notebook.create(infinite: infinite, style: style);
     try {
       await Library.save(file, nb);
     } catch (e) {
@@ -156,6 +157,71 @@ class _LibraryScreenState extends State<LibraryScreen> {
     } catch (e) {
       _snack('No se pudo importar el PDF: $e');
     }
+  }
+
+  /// Nombre + plantilla de papel del cuaderno nuevo (la última elegida se recuerda).
+  Future<(String, PaperStyle)?> _askNew(bool infinite) async {
+    var style = await Library.lastStyle();
+    if (!mounted) return null;
+    final ctrl = TextEditingController(text: infinite ? 'Lienzo' : 'Cuaderno');
+    ctrl.selection = TextSelection(baseOffset: 0, extentOffset: ctrl.text.length);
+    final result = await showDialog<(String, PaperStyle)>(
+      context: context,
+      builder: (c) => StatefulBuilder(
+        builder: (c, setD) {
+          void submit() {
+            if (ctrl.text.trim().isEmpty) return;
+            Navigator.pop(c, (ctrl.text.trim(), style));
+          }
+
+          return AlertDialog(
+            title: Text(infinite ? 'Nuevo lienzo' : 'Nuevo cuaderno'),
+            content: SizedBox(
+              width: 420,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  TextField(
+                    controller: ctrl,
+                    autofocus: true,
+                    decoration: const InputDecoration(labelText: 'Nombre'),
+                    onSubmitted: (_) => submit(),
+                  ),
+                  const SizedBox(height: 16),
+                  Text('Papel', style: Theme.of(c).textTheme.labelLarge),
+                  const SizedBox(height: 6),
+                  Wrap(spacing: 6, runSpacing: 4, children: [
+                    for (final pt in PaperPattern.values)
+                      ChoiceChip(label: Text(pt.label), selected: style.pattern == pt, onSelected: (_) => setD(() => style = style.copyWith(pattern: pt))),
+                  ]),
+                  if (!infinite) ...[
+                    const SizedBox(height: 12),
+                    Wrap(spacing: 6, runSpacing: 4, children: [
+                      for (final f in PageFormat.all)
+                        ChoiceChip(label: Text(f.label), selected: style.format == f.key, onSelected: (_) => setD(() => style = style.copyWith(format: f.key))),
+                    ]),
+                  ],
+                  const SizedBox(height: 4),
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('Fondo oscuro (pizarra)'),
+                    value: style.dark,
+                    onChanged: (v) => setD(() => style = style.copyWith(dark: v)),
+                  ),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(onPressed: () => Navigator.pop(c), child: const Text('Cancelar')),
+              FilledButton(onPressed: submit, child: const Text('Crear')),
+            ],
+          );
+        },
+      ),
+    );
+    if (result != null) await Library.setLastStyle(result.$2);
+    return result;
   }
 
   Future<String?> _askName(String title, String initial) {

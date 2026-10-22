@@ -8,6 +8,7 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../export/export.dart';
 import '../ink/recognize.dart';
@@ -155,6 +156,7 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
     WidgetsBinding.instance.addObserver(this);
     RasterCache.instance.addListener(_onRasterReady);
     _layoutPages();
+    _loadPenPrefs();
     if (TabletMapper.supported) {
       TabletMapper.instance.loadMode().then((m) {
         if (mounted) _setTabletMode(m, persist: false);
@@ -1126,7 +1128,8 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
 
   @override
   Widget build(BuildContext context) {
-    final bg = nb.infinite ? nb.pages.first.style.background : const Color(0xFFE9E9E4);
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    final bg = nb.infinite ? nb.pages.first.style.background : (dark ? const Color(0xFF2A2C30) : const Color(0xFFE9E9E4));
     return PopScope(
       canPop: false,
       onPopInvokedWithResult: (didPop, _) async {
@@ -1201,6 +1204,8 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
                     else
                       Positioned(top: 12, left: 12, right: 12, child: Center(child: _toolbar())),
                     if (_selPage != null && _mode == null) _selectionBar(),
+                    if (!nb.infinite && nb.pages.length > 1 && !_presenting)
+                      Positioned(left: 12, bottom: 12, child: _pageIndicator()),
                   ],
                 );
               },
@@ -1274,14 +1279,14 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
               ],
             ),
             const SizedBox(width: 6),
-            for (final c in _colors) _swatch(c, _color == c, () => setState(() => _color = c)),
+            for (final c in _colors) _swatch(c, _color == c, () => _setPen(color: c)),
             const SizedBox(width: 6),
             for (final s in _sizes)
               IconButton(
                 tooltip: 'Grosor',
                 isSelected: _size == s,
                 icon: Icon(Icons.circle, size: 6 + s * 2),
-                onPressed: () => setState(() => _size = s),
+                onPressed: () => _setPen(size: s),
               ),
             const SizedBox(width: 6),
             IconButton(
@@ -1393,6 +1398,56 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
     ],
   );
 
+  // Color y grosor se recuerdan entre sesiones.
+  static const _colorKey = 'penColor', _sizeKey = 'penSize';
+
+  Future<void> _loadPenPrefs() async {
+    final prefs = await SharedPreferences.getInstance();
+    final c = prefs.getInt(_colorKey), sz = prefs.getDouble(_sizeKey);
+    if (!mounted) return;
+    setState(() {
+      if (c != null && _colors.any((x) => x.toARGB32() == c)) _color = Color(c);
+      if (sz != null && _sizes.contains(sz)) _size = sz;
+    });
+  }
+
+  void _setPen({Color? color, double? size}) {
+    setState(() {
+      _color = color ?? _color;
+      _size = size ?? _size;
+    });
+    SharedPreferences.getInstance().then((p) {
+      p.setInt(_colorKey, _color.toARGB32());
+      p.setDouble(_sizeKey, _size);
+    });
+  }
+
+  /// "3 / 12": toca para saltar a una página.
+  Widget _pageIndicator() {
+    return ValueListenableBuilder(
+      valueListenable: _committed,
+      builder: (context, _, _) => Material(
+        elevation: 2,
+        borderRadius: BorderRadius.circular(16),
+        color: Theme.of(context).colorScheme.surface,
+        child: PopupMenuButton<int>(
+          tooltip: 'Ir a página',
+          onSelected: _goToPage,
+          itemBuilder: (_) => [for (var i = 0; i < nb.pages.length; i++) PopupMenuItem(value: i, child: Text('Página ${i + 1}'))],
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+            child: Text('${_currentPage + 1} / ${nb.pages.length}'),
+          ),
+        ),
+      ),
+    );
+  }
+
+  void _goToPage(int i) {
+    _pan = Offset(_pan.dx, 88 - _pageRects[i].top * _scale);
+    _committed.value++;
+  }
+
   void _togglePresenting() => setState(() {
     _presenting = !_presenting;
     _clearSelection();
@@ -1415,7 +1470,7 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
           tool(Tool.fadeInk, Icons.auto_awesome, 'Tinta temporal'),
           tool(Tool.hand, Icons.pan_tool_outlined, 'Mover'),
           _eraserButton(Theme.of(context).colorScheme),
-          for (final c in _colors.take(4)) _swatch(c, _color == c, () => setState(() => _color = c)),
+          for (final c in _colors.take(4)) _swatch(c, _color == c, () => _setPen(color: c)),
           IconButton(tooltip: 'Deshacer', icon: const Icon(Icons.undo), onPressed: _undo.isEmpty ? null : _undoAction),
           IconButton(
             tooltip: 'Salir de presentación (F5)',

@@ -45,6 +45,8 @@ class _MisNotasAppState extends State<MisNotasApp> {
       title: 'MisNotas',
       debugShowCheckedModeBanner: false,
       theme: ThemeData(colorSchemeSeed: const Color(0xFF2F6FEB), useMaterial3: true),
+      darkTheme: ThemeData(colorSchemeSeed: const Color(0xFF2F6FEB), useMaterial3: true, brightness: Brightness.dark),
+      themeMode: ThemeMode.system,
       home: const LibraryScreen(),
     );
   }

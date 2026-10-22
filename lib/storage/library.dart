@@ -9,6 +9,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../model/notebook.dart';
+import '../model/paper.dart';
 
 const notebookExt = '.misnota';
 
@@ -32,6 +33,16 @@ class Library {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(_prefKey, path);
   }
+
+  static const _styleKey = 'lastPaperStyle';
+
+  static Future<PaperStyle> lastStyle() async {
+    final raw = (await SharedPreferences.getInstance()).getString(_styleKey);
+    return raw == null ? const PaperStyle() : PaperStyle.fromJson(jsonDecode(raw) as Map<String, dynamic>);
+  }
+
+  static Future<void> setLastStyle(PaperStyle s) async =>
+      (await SharedPreferences.getInstance()).setString(_styleKey, jsonEncode(s.toJson()));
 
   static String titleOf(FileSystemEntity e) => p.basenameWithoutExtension(e.path);
 
