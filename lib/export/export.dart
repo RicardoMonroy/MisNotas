@@ -1,0 +1,95 @@
+import 'dart:typed_data';
+import 'dart:ui';
+
+import 'package:pdf/pdf.dart';
+
+import '../model/notebook.dart';
+import '../model/paper.dart';
+
+/// PDF vectorial: papel y trazos como trazados, no como imagen.
+Future<Uint8List> exportPdf(Notebook nb) async {
+  final doc = PdfDocument();
+  for (var i = 0; i < nb.pages.length; i++) {
+    final page = nb.pages[i];
+    final style = page.style;
+    final Rect area;
+    final Offset origin;
+    final Rect patternArea;
+    if (nb.infinite) {
+      area = (nb.inkBounds(i) ?? const Rect.fromLTWH(0, 0, 400, 300)).inflate(24);
+      patternArea = area;
+      origin = Offset.zero;
+    } else {
+      area = Offset.zero & style.size;
+      final inner = pageInnerArea(style);
+      patternArea = inner.area;
+      origin = inner.origin;
+    }
+
+    final pdfPage = PdfPage(doc, pageFormat: PdfPageFormat(area.width, area.height));
+    final g = pdfPage.getGraphics();
+    // PDF tiene el origen abajo a la izquierda: invertimos Y.
+    double x(double v) => v - area.left;
+    double y(double v) => area.height - (v - area.top);
+
+    void setColor(Color c, {bool stroke = false}) {
+      g.setGraphicState(PdfGraphicState(opacity: c.a));
+      final pc = PdfColor(c.r, c.g, c.b);
+      stroke ? g.setStrokeColor(pc) : g.setFillColor(pc);
+    }
+
+    void clipTo(Rect r) {
+      g.drawRect(x(r.left), y(r.bottom), r.width, r.height);
+      g.clipPath();
+    }
+
+    setColor(style.background);
+    g.drawRect(0, 0, area.width, area.height);
+    g.fillPath();
+
+    g.saveContext();
+    clipTo(patternArea);
+    paperGeometry(
+      style.pattern,
+      patternArea,
+      origin,
+      line: (a, b, role) {
+        setColor(lineColor(role, style.dark), stroke: true);
+        g.setLineWidth(lineWidth(role));
+        g.moveTo(x(a.dx), y(a.dy));
+        g.lineTo(x(b.dx), y(b.dy));
+        g.strokePath();
+      },
+      dot: (c, r) {
+        setColor(lineColor(LineRole.major, style.dark));
+        g.drawEllipse(x(c.dx), y(c.dy), r, r);
+        g.fillPath();
+      },
+    );
+    g.restoreContext();
+
+    if (!nb.infinite && style.marginMm > 0 && style.pattern == PaperPattern.lined) {
+      setColor(lineColor(LineRole.margin, style.dark), stroke: true);
+      g.setLineWidth(lineWidth(LineRole.margin));
+      g.moveTo(x(patternArea.left), 0);
+      g.lineTo(x(patternArea.left), area.height);
+      g.strokePath();
+    }
+
+    g.saveContext();
+    clipTo(area);
+    for (final s in page.strokes) {
+      final o = s.outline;
+      if (o.length < 3) continue;
+      setColor(s.color);
+      g.moveTo(x(o.first.dx), y(o.first.dy));
+      for (final pt in o.skip(1)) {
+        g.lineTo(x(pt.dx), y(pt.dy));
+      }
+      g.closePath();
+      g.fillPath();
+    }
+    g.restoreContext();
+  }
+  return doc.save();
+}

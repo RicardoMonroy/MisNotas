@@ -1,0 +1,885 @@
+import 'dart:async';
+import 'dart:io';
+import 'dart:math' as math;
+import 'dart:ui' as ui;
+
+import 'package:file_picker/file_picker.dart';
+import 'package:flutter/gestures.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+
+import '../export/export.dart';
+import '../ink/stroke.dart';
+import '../model/notebook.dart';
+import '../model/paper.dart';
+import '../render/page_render.dart';
+import '../storage/library.dart';
+import 'paper_sheet.dart';
+
+enum Tool { pen, highlighter, eraser, lasso }
+
+enum _InkMode { draw, erase, lasso, selMove, selScale }
+
+class EditorScreen extends StatefulWidget {
+  const EditorScreen({super.key, required this.file, required this.notebook});
+  final File file;
+  final Notebook notebook;
+
+  @override
+  State<EditorScreen> createState() => _EditorScreenState();
+}
+
+class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver {
+  static const _colors = [
+    Color(0xFF1F2328),
+    Color(0xFF2F6FEB),
+    Color(0xFFD1242F),
+    Color(0xFF1A7F37),
+    Color(0xFFBF8700),
+    Color(0xFFFFFFFF),
+  ];
+  static const _sizes = [1.5, 3.0, 6.0];
+  static const _pageGap = 32.0;
+
+  late final Notebook nb = widget.notebook;
+
+  // Vista: pantalla = mundo * _scale + _pan.
+  double _scale = 1;
+  Offset _pan = Offset.zero;
+  Size _viewSize = Size.zero;
+  bool _fitted = false;
+  List<Rect> _pageRects = [];
+
+  /// Repinta las páginas (vista o contenido cambió) sin reconstruir widgets.
+  final _committed = ValueNotifier<int>(0);
+
+  /// Repinta lo efímero: trazo en curso, lazo, selección.
+  final _overlay = ValueNotifier<int>(0);
+
+  Tool _tool = Tool.pen;
+  Color _color = _colors.first;
+  double _size = _sizes[1];
+  bool _fingerDraws = false;
+
+  // Historial: por cada cambio, las listas de trazos previas de las páginas tocadas.
+  final List<Map<int, List<Stroke>>> _undo = [];
+  final List<Map<int, List<Stroke>>> _redo = [];
+
+  // Entrada.
+  final Map<int, Offset> _panPointers = {};
+  int? _inkPointer;
+  _InkMode? _mode;
+  int? _livePage;
+  Stroke? _live;
+  List<Offset> _lasso = [];
+  Map<int, List<Stroke>>? _eraseBefore;
+  Offset _dragStart = Offset.zero;
+  double _lastPanZoomScale = 1;
+
+  // Selección (coordenadas de página).
+  int? _selPage;
+  List<Stroke> _sel = [];
+  Rect _selBounds = Rect.zero;
+  Offset _selDelta = Offset.zero;
+  double _selScale = 1;
+  List<Stroke> _clipboard = [];
+
+  // Guardado.
+  Timer? _saveTimer;
+  Future<void> _saving = Future.value();
+  bool _dirty = false;
+
+  final _pictureCache = Expando<(Object, Object, Object, ui.Picture)>();
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _layoutPages();
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _saveNow();
+    _committed.dispose();
+    _overlay.dispose();
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state != AppLifecycleState.resumed) _saveNow();
+  }
+
+  // ---------- Geometría ----------
+
+  void _layoutPages() {
+    if (nb.infinite) {
+      _pageRects = [const Rect.fromLTRB(-1e9, -1e9, 1e9, 1e9)];
+      return;
+    }
+    var y = 0.0;
+    _pageRects = [
+      for (final p in nb.pages)
+        () {
+          final s = p.style.size;
+          final r = Rect.fromLTWH(-s.width / 2, y, s.width, s.height);
+          y += s.height + _pageGap;
+          return r;
+        }(),
+    ];
+  }
+
+  Offset _pageOrigin(int i) => nb.infinite ? Offset.zero : _pageRects[i].topLeft;
+
+  Offset _toWorld(Offset screen) => (screen - _pan) / _scale;
+
+  Offset _toPage(int i, Offset screen) => _toWorld(screen) - _pageOrigin(i);
+
+  int? _pageAt(Offset screen) {
+    if (nb.infinite) return 0;
+    final w = _toWorld(screen);
+    for (var i = 0; i < _pageRects.length; i++) {
+      if (_pageRects[i].contains(w)) return i;
+    }
+    return null;
+  }
+
+  /// Página más cercana al centro de la pantalla.
+  int get _currentPage {
+    if (nb.infinite) return 0;
+    final c = _toWorld(_viewSize.center(Offset.zero));
+    var best = 0;
+    var bestDist = double.infinity;
+    for (var i = 0; i < _pageRects.length; i++) {
+      final r = _pageRects[i];
+      final d = c.dy < r.top ? r.top - c.dy : (c.dy > r.bottom ? c.dy - r.bottom : 0.0);
+      if (d < bestDist) {
+        bestDist = d;
+        best = i;
+      }
+    }
+    return best;
+  }
+
+  void _fitIfNeeded(Size size) {
+    _viewSize = size;
+    if (_fitted || size.isEmpty) return;
+    _fitted = true;
+    if (nb.infinite) {
+      _scale = 1;
+      _pan = nb.pages.first.style.pattern == PaperPattern.cartesian
+          ? size.center(Offset.zero)
+          : const Offset(48, 96);
+    } else {
+      final w = _pageRects.first.width;
+      _scale = ((size.width - 32) / w).clamp(0.2, 2.0);
+      _pan = Offset(size.width / 2, 88);
+    }
+  }
+
+  void _zoomAround(Offset focal, double factor) {
+    final newScale = (_scale * factor).clamp(0.2, 6.0);
+    final world = _toWorld(focal);
+    _scale = newScale;
+    _pan = focal - world * _scale;
+    _committed.value++;
+  }
+
+  // ---------- Historial y guardado ----------
+
+  void _commit(Map<int, List<Stroke>> changes) {
+    final before = {for (final k in changes.keys) k: nb.pages[k].strokes};
+    changes.forEach((k, v) => nb.pages[k].strokes = v);
+    _pushHistory(before);
+  }
+
+  void _pushHistory(Map<int, List<Stroke>> before) {
+    _undo.add(before);
+    _redo.clear();
+    _contentChanged();
+  }
+
+  void _contentChanged() {
+    _committed.value++;
+    _overlay.value++;
+    _scheduleSave();
+    setState(() {});
+  }
+
+  void _swapHistory(List<Map<int, List<Stroke>>> from, List<Map<int, List<Stroke>>> to) {
+    if (from.isEmpty) return;
+    _clearSelection();
+    final snap = from.removeLast();
+    to.add({for (final k in snap.keys) k: nb.pages[k].strokes});
+    snap.forEach((k, v) => nb.pages[k].strokes = v);
+    _contentChanged();
+  }
+
+  void _undoAction() => _swapHistory(_undo, _redo);
+  void _redoAction() => _swapHistory(_redo, _undo);
+
+  void _scheduleSave() {
+    _dirty = true;
+    _saveTimer?.cancel();
+    _saveTimer = Timer(const Duration(milliseconds: 1500), _saveNow);
+  }
+
+  Future<void> _saveNow() {
+    _saveTimer?.cancel();
+    if (!_dirty) return _saving;
+    _dirty = false;
+    return _saving = _saving.then((_) async {
+      try {
+        final thumb = await renderPagePng(nb, 0, maxWidthPx: 360);
+        await Library.save(widget.file, nb, thumbnail: thumb);
+      } catch (e) {
+        _dirty = true;
+        if (mounted) _snack('No se pudo guardar: $e');
+      }
+    });
+  }
+
+  void _snack(String msg) => ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+
+  // ---------- Selección ----------
+
+  Offset get _selAnchor => _selBounds.topLeft;
+
+  Rect get _selRectNow => Rect.fromLTWH(
+        _selAnchor.dx + _selDelta.dx,
+        _selAnchor.dy + _selDelta.dy,
+        _selBounds.width * _selScale,
+        _selBounds.height * _selScale,
+      );
+
+  void _select(int page, List<Stroke> strokes) {
+    _selPage = strokes.isEmpty ? null : page;
+    _sel = strokes;
+    _selDelta = Offset.zero;
+    _selScale = 1;
+    _selBounds = strokes.isEmpty
+        ? Rect.zero
+        : strokes.map((s) => s.bounds).reduce((a, b) => a.expandToInclude(b));
+    _committed.value++;
+    _overlay.value++;
+    setState(() {});
+  }
+
+  void _clearSelection() {
+    if (_selPage != null) _select(0, []);
+  }
+
+  void _applySelectionTransform() {
+    final page = _selPage!;
+    final map = {
+      for (final s in _sel) s: s.transformed(delta: _selDelta, scale: _selScale, anchor: _selAnchor),
+    };
+    _commit({page: [for (final s in nb.pages[page].strokes) map[s] ?? s]});
+    _select(page, map.values.toList());
+  }
+
+  void _recolorSelection(Color c) {
+    final page = _selPage!;
+    final map = {
+      for (final s in _sel)
+        s: s.transformed(color: s.kind == StrokeKind.highlighter ? c.withValues(alpha: 0.35) : c),
+    };
+    _commit({page: [for (final s in nb.pages[page].strokes) map[s] ?? s]});
+    _select(page, map.values.toList());
+  }
+
+  void _deleteSelection() {
+    if (_selPage == null) return;
+    final page = _selPage!;
+    final gone = _sel.toSet();
+    _commit({page: nb.pages[page].strokes.where((s) => !gone.contains(s)).toList()});
+    _clearSelection();
+  }
+
+  void _copySelection() {
+    if (_selPage == null) return;
+    _clipboard = _sel;
+    setState(() {});
+  }
+
+  void _paste() {
+    if (_clipboard.isEmpty) return;
+    final page = _currentPage;
+    final bounds = _clipboard.map((s) => s.bounds).reduce((a, b) => a.expandToInclude(b));
+    final target = _toPage(page, _viewSize.center(Offset.zero));
+    final delta = target - bounds.center;
+    final pasted = [for (final s in _clipboard) s.transformed(delta: delta)];
+    _commit({page: [...nb.pages[page].strokes, ...pasted]});
+    _select(page, pasted);
+  }
+
+  // ---------- Entrada ----------
+
+  bool _isPanPointer(PointerDownEvent e) =>
+      (e.kind == PointerDeviceKind.touch && !_fingerDraws) ||
+      (e.kind == PointerDeviceKind.mouse && e.buttons & (kMiddleMouseButton | kSecondaryMouseButton) != 0);
+
+  bool _isEraserEvent(PointerEvent e) =>
+      _tool == Tool.eraser ||
+      e.kind == PointerDeviceKind.invertedStylus ||
+      (e.kind == PointerDeviceKind.stylus && e.buttons & (kPrimaryStylusButton | kSecondaryStylusButton) != 0);
+
+  double _pressure(PointerEvent e) {
+    final range = e.pressureMax - e.pressureMin;
+    return range > 0 ? ((e.pressure - e.pressureMin) / range).clamp(0.0, 1.0) : 0.5;
+  }
+
+  void _onDown(PointerDownEvent e) {
+    if (_isPanPointer(e)) {
+      _panPointers[e.pointer] = e.localPosition;
+      return;
+    }
+    if (_inkPointer != null) return;
+    final pos = e.localPosition;
+
+    if (_isEraserEvent(e)) {
+      _start(e, _InkMode.erase);
+      _eraseBefore = {};
+      _eraseAt(pos);
+      return;
+    }
+
+    if (_tool == Tool.lasso) {
+      if (_selPage != null) {
+        final p = _toPage(_selPage!, pos);
+        final r = _selRectNow;
+        if ((p - r.bottomRight).distance <= 18 / _scale) {
+          _start(e, _InkMode.selScale);
+          return;
+        }
+        if (r.inflate(6 / _scale).contains(p)) {
+          _start(e, _InkMode.selMove);
+          _dragStart = p;
+          return;
+        }
+        _clearSelection();
+      }
+      final page = _pageAt(pos);
+      if (page == null) return;
+      _start(e, _InkMode.lasso);
+      _livePage = page;
+      _lasso = [_toPage(page, pos)];
+      return;
+    }
+
+    final page = _pageAt(pos);
+    if (page == null) return;
+    _clearSelection();
+    _start(e, _InkMode.draw);
+    _livePage = page;
+    final isHl = _tool == Tool.highlighter;
+    _live = Stroke(
+      color: isHl ? _color.withValues(alpha: 0.35) : _color,
+      size: isHl ? _size * 5 : _size * 2,
+      kind: isHl ? StrokeKind.highlighter : StrokeKind.pen,
+      hasPressure: e.pressureMax > e.pressureMin,
+    )..add(_toPage(page, pos), _pressure(e));
+    _overlay.value++;
+  }
+
+  void _start(PointerEvent e, _InkMode mode) {
+    _inkPointer = e.pointer;
+    _mode = mode;
+  }
+
+  void _onMove(PointerMoveEvent e) {
+    if (_panPointers.containsKey(e.pointer)) {
+      _onPanPointerMove(e.pointer, e.localPosition);
+      return;
+    }
+    if (e.pointer != _inkPointer) return;
+    final pos = e.localPosition;
+    switch (_mode!) {
+      case _InkMode.draw:
+        _live!.add(_toPage(_livePage!, pos), _pressure(e));
+      case _InkMode.erase:
+        _eraseAt(pos);
+      case _InkMode.lasso:
+        _lasso.add(_toPage(_livePage!, pos));
+      case _InkMode.selMove:
+        _selDelta = _toPage(_selPage!, pos) - _dragStart;
+      case _InkMode.selScale:
+        final v = _toPage(_selPage!, pos) - _selAnchor;
+        final w = math.max(_selBounds.width, 1.0), h = math.max(_selBounds.height, 1.0);
+        _selScale = math.max(v.dx / w, v.dy / h).clamp(0.1, 10.0);
+    }
+    _overlay.value++;
+  }
+
+  void _onUp(PointerEvent e) {
+    if (_panPointers.remove(e.pointer) != null) return;
+    if (e.pointer != _inkPointer) return;
+    final mode = _mode!;
+    _inkPointer = null;
+    _mode = null;
+    switch (mode) {
+      case _InkMode.draw:
+        final s = _live!..finish();
+        _live = null;
+        final page = _livePage!;
+        _commit({page: [...nb.pages[page].strokes, s]});
+      case _InkMode.erase:
+        if (_eraseBefore!.isNotEmpty) _pushHistory(_eraseBefore!);
+        _eraseBefore = null;
+      case _InkMode.lasso:
+        final page = _livePage!;
+        final path = Path()..addPolygon(_lasso, true);
+        _lasso = [];
+        _select(page, nb.pages[page].strokes.where((s) => s.insideLasso(path)).toList());
+      case _InkMode.selMove:
+      case _InkMode.selScale:
+        if (_selDelta != Offset.zero || _selScale != 1) _applySelectionTransform();
+    }
+    _overlay.value++;
+  }
+
+  void _eraseAt(Offset screen) {
+    final page = _pageAt(screen);
+    if (page == null) return;
+    final p = _toPage(page, screen);
+    final strokes = nb.pages[page].strokes;
+    final kept = strokes.where((s) => !s.hitTest(p, 8 / _scale)).toList();
+    if (kept.length == strokes.length) return;
+    _eraseBefore!.putIfAbsent(page, () => strokes);
+    nb.pages[page].strokes = kept;
+    _committed.value++;
+  }
+
+  /// 1 dedo: desplaza. 2+: desplaza y hace zoom alrededor del centroide.
+  void _onPanPointerMove(int pointer, Offset pos) {
+    Offset centroid(Iterable<Offset> ps) => ps.reduce((a, b) => a + b) / ps.length.toDouble();
+    double spread(Iterable<Offset> ps, Offset c) =>
+        ps.map((p) => (p - c).distance).reduce((a, b) => a + b) / ps.length;
+
+    final before = _panPointers.values.toList();
+    _panPointers[pointer] = pos;
+    final after = _panPointers.values.toList();
+    final c0 = centroid(before), c1 = centroid(after);
+    var factor = 1.0;
+    if (after.length >= 2) {
+      final s0 = spread(before, c0);
+      if (s0 > 0) factor = spread(after, c1) / s0;
+    }
+    final world = _toWorld(c0);
+    _scale = (_scale * factor).clamp(0.2, 6.0);
+    _pan = c1 - world * _scale;
+    _committed.value++;
+  }
+
+  void _onSignal(PointerSignalEvent e) {
+    if (e is! PointerScrollEvent) return;
+    final keys = HardwareKeyboard.instance;
+    if (keys.isControlPressed) {
+      _zoomAround(e.localPosition, math.exp(-e.scrollDelta.dy / 300));
+    } else {
+      _pan -= keys.isShiftPressed ? Offset(e.scrollDelta.dy, 0) : e.scrollDelta;
+      _committed.value++;
+    }
+  }
+
+  // ---------- Páginas y menú ----------
+
+  void _addPage() {
+    final i = _currentPage;
+    nb.pages.insert(i + 1, NotePage(style: nb.pages[i].style));
+    _afterPagesChanged();
+    _pan = Offset(_pan.dx, 88 - _pageRects[i + 1].top * _scale);
+    _committed.value++;
+  }
+
+  Future<void> _deletePage() async {
+    if (nb.pages.length <= 1) return;
+    final i = _currentPage;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (c) => AlertDialog(
+        title: Text('¿Eliminar la página ${i + 1}?'),
+        content: const Text('No se puede deshacer.'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(c, false), child: const Text('Cancelar')),
+          FilledButton(onPressed: () => Navigator.pop(c, true), child: const Text('Eliminar')),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    nb.pages.removeAt(i);
+    _afterPagesChanged();
+  }
+
+  /// Añadir/quitar páginas cambia los índices: el historial deja de ser válido.
+  void _afterPagesChanged() {
+    _clearSelection();
+    _undo.clear();
+    _redo.clear();
+    _layoutPages();
+    _contentChanged();
+  }
+
+  Future<void> _editPaper() async {
+    final i = _currentPage;
+    await showPaperSheet(
+      context,
+      initial: nb.pages[i].style,
+      infinite: nb.infinite,
+      onChanged: (style, allPages) {
+        for (var k = 0; k < nb.pages.length; k++) {
+          if (allPages || k == i) nb.pages[k].style = style;
+        }
+        _layoutPages();
+        _contentChanged();
+      },
+    );
+  }
+
+  Future<void> _export({required bool pdf}) async {
+    await _saveNow();
+    final title = Library.titleOf(widget.file);
+    try {
+      final bytes = pdf ? await exportPdf(nb) : await renderPagePng(nb, _currentPage);
+      final uri = await FilePicker.saveFile(
+        fileName: pdf ? '$title.pdf' : '$title - página ${_currentPage + 1}.png',
+        bytes: bytes,
+        mimeType: pdf ? 'application/pdf' : 'image/png',
+      );
+      if (uri != null && mounted) _snack('Exportado');
+    } catch (e) {
+      if (mounted) _snack('No se pudo exportar: $e');
+    }
+  }
+
+  // ---------- UI ----------
+
+  @override
+  Widget build(BuildContext context) {
+    final bg = nb.infinite ? nb.pages.first.style.background : const Color(0xFFE9E9E4);
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) async {
+        if (didPop) return;
+        final nav = Navigator.of(context);
+        await _saveNow();
+        nav.pop();
+      },
+      child: CallbackShortcuts(
+        bindings: {
+          const SingleActivator(LogicalKeyboardKey.keyZ, control: true): _undoAction,
+          const SingleActivator(LogicalKeyboardKey.keyZ, control: true, shift: true): _redoAction,
+          const SingleActivator(LogicalKeyboardKey.keyY, control: true): _redoAction,
+          const SingleActivator(LogicalKeyboardKey.keyC, control: true): _copySelection,
+          const SingleActivator(LogicalKeyboardKey.keyV, control: true): _paste,
+          const SingleActivator(LogicalKeyboardKey.delete): _deleteSelection,
+          const SingleActivator(LogicalKeyboardKey.backspace): _deleteSelection,
+          const SingleActivator(LogicalKeyboardKey.escape): _clearSelection,
+          const SingleActivator(LogicalKeyboardKey.keyP): () => setState(() => _tool = Tool.pen),
+          const SingleActivator(LogicalKeyboardKey.keyH): () => setState(() => _tool = Tool.highlighter),
+          const SingleActivator(LogicalKeyboardKey.keyE): () => setState(() => _tool = Tool.eraser),
+          const SingleActivator(LogicalKeyboardKey.keyL): () => setState(() => _tool = Tool.lasso),
+        },
+        child: Focus(
+          autofocus: true,
+          child: Scaffold(
+            backgroundColor: bg,
+            body: LayoutBuilder(
+              builder: (context, constraints) {
+                _fitIfNeeded(constraints.biggest);
+                _viewSize = constraints.biggest;
+                return Stack(
+                  children: [
+                    Positioned.fill(
+                      child: Listener(
+                        behavior: HitTestBehavior.opaque,
+                        onPointerDown: _onDown,
+                        onPointerMove: _onMove,
+                        onPointerUp: _onUp,
+                        onPointerCancel: _onUp,
+                        onPointerSignal: _onSignal,
+                        onPointerPanZoomStart: (_) => _lastPanZoomScale = 1,
+                        onPointerPanZoomUpdate: (e) {
+                          _pan += e.panDelta;
+                          _zoomAround(e.localPosition, e.scale / _lastPanZoomScale);
+                          _lastPanZoomScale = e.scale;
+                        },
+                        child: Stack(
+                          fit: StackFit.expand,
+                          children: [
+                            RepaintBoundary(child: CustomPaint(painter: _PagesPainter(this))),
+                            RepaintBoundary(child: CustomPaint(painter: _OverlayPainter(this))),
+                          ],
+                        ),
+                      ),
+                    ),
+                    Positioned(top: 12, left: 12, right: 12, child: Center(child: _toolbar())),
+                    if (_selPage != null && _mode == null) _selectionBar(),
+                  ],
+                );
+              },
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _toolbar() {
+    final scheme = Theme.of(context).colorScheme;
+    Widget toolBtn(Tool t, IconData icon, String tip) => IconButton(
+          tooltip: tip,
+          isSelected: _tool == t,
+          icon: Icon(icon),
+          onPressed: () => setState(() {
+            _tool = t;
+            if (t != Tool.lasso) _clearSelection();
+          }),
+        );
+    return Material(
+      elevation: 3,
+      borderRadius: BorderRadius.circular(28),
+      color: scheme.surface,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+        child: Wrap(
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            IconButton(
+              tooltip: 'Biblioteca',
+              icon: const Icon(Icons.arrow_back),
+              onPressed: () => Navigator.maybePop(context),
+            ),
+            Padding(
+              padding: const EdgeInsets.only(right: 8),
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 180),
+                child: Text(
+                  Library.titleOf(widget.file),
+                  overflow: TextOverflow.ellipsis,
+                  style: Theme.of(context).textTheme.titleSmall,
+                ),
+              ),
+            ),
+            toolBtn(Tool.pen, Icons.edit, 'Pluma (P)'),
+            toolBtn(Tool.highlighter, Icons.highlight, 'Resaltador (H)'),
+            toolBtn(Tool.eraser, Icons.auto_fix_normal, 'Borrador (E)'),
+            toolBtn(Tool.lasso, Icons.gesture, 'Lazo (L)'),
+            const SizedBox(width: 6),
+            for (final c in _colors) _swatch(c, _color == c, () => setState(() => _color = c)),
+            const SizedBox(width: 6),
+            for (final s in _sizes)
+              IconButton(
+                tooltip: 'Grosor',
+                isSelected: _size == s,
+                icon: Icon(Icons.circle, size: 6 + s * 2),
+                onPressed: () => setState(() => _size = s),
+              ),
+            const SizedBox(width: 6),
+            IconButton(tooltip: 'Deshacer', icon: const Icon(Icons.undo), onPressed: _undo.isEmpty ? null : _undoAction),
+            IconButton(tooltip: 'Rehacer', icon: const Icon(Icons.redo), onPressed: _redo.isEmpty ? null : _redoAction),
+            if (_clipboard.isNotEmpty)
+              IconButton(tooltip: 'Pegar', icon: const Icon(Icons.content_paste), onPressed: _paste),
+            PopupMenuButton<String>(
+              tooltip: 'Más',
+              icon: const Icon(Icons.more_vert),
+              onSelected: (v) => switch (v) {
+                'paper' => _editPaper(),
+                'add' => _addPage(),
+                'delete' => _deletePage(),
+                'pdf' => _export(pdf: true),
+                'png' => _export(pdf: false),
+                'finger' => setState(() => _fingerDraws = !_fingerDraws),
+                _ => null,
+              },
+              itemBuilder: (_) => [
+                const PopupMenuItem(value: 'paper', child: ListTile(leading: Icon(Icons.grid_on), title: Text('Papel…'))),
+                if (!nb.infinite) ...[
+                  const PopupMenuItem(value: 'add', child: ListTile(leading: Icon(Icons.note_add_outlined), title: Text('Añadir página'))),
+                  if (nb.pages.length > 1)
+                    const PopupMenuItem(value: 'delete', child: ListTile(leading: Icon(Icons.delete_outline), title: Text('Eliminar página'))),
+                ],
+                const PopupMenuItem(value: 'pdf', child: ListTile(leading: Icon(Icons.picture_as_pdf_outlined), title: Text('Exportar PDF'))),
+                PopupMenuItem(
+                  value: 'png',
+                  child: ListTile(leading: const Icon(Icons.image_outlined), title: Text(nb.infinite ? 'Exportar PNG' : 'Exportar página como PNG')),
+                ),
+                CheckedPopupMenuItem(value: 'finger', checked: _fingerDraws, child: const Text('Dibujar con el dedo')),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _swatch(Color c, bool selected, VoidCallback onTap) {
+    final scheme = Theme.of(context).colorScheme;
+    return GestureDetector(
+      onTap: onTap,
+      child: Container(
+        width: 22,
+        height: 22,
+        margin: const EdgeInsets.symmetric(horizontal: 3),
+        decoration: BoxDecoration(
+          color: c,
+          shape: BoxShape.circle,
+          border: Border.all(
+            color: selected ? scheme.primary : Colors.black26,
+            width: selected ? 3 : 1,
+            strokeAlign: BorderSide.strokeAlignOutside,
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _selectionBar() {
+    final r = _selRectNow;
+    final topLeft = (r.topLeft + _pageOrigin(_selPage!)) * _scale + _pan;
+    return Positioned(
+      left: topLeft.dx.clamp(8.0, math.max(8.0, _viewSize.width - 340)),
+      top: (topLeft.dy - 56).clamp(72.0, math.max(72.0, _viewSize.height - 56)),
+      child: Material(
+        elevation: 3,
+        borderRadius: BorderRadius.circular(24),
+        color: Theme.of(context).colorScheme.surface,
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const SizedBox(width: 6),
+            for (final c in _colors) _swatch(c, false, () => _recolorSelection(c)),
+            IconButton(tooltip: 'Copiar', icon: const Icon(Icons.copy), onPressed: _copySelection),
+            IconButton(tooltip: 'Eliminar', icon: const Icon(Icons.delete_outline), onPressed: _deleteSelection),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _PagesPainter extends CustomPainter {
+  _PagesPainter(this.s) : super(repaint: s._committed);
+  final _EditorScreenState s;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    canvas.translate(s._pan.dx, s._pan.dy);
+    canvas.scale(s._scale);
+    final visible = Rect.fromLTWH(-s._pan.dx / s._scale, -s._pan.dy / s._scale, size.width / s._scale, size.height / s._scale);
+    final hidden = s._sel.toSet();
+
+    if (s.nb.infinite) {
+      final page = s.nb.pages.first;
+      paintPattern(canvas, page.style.pattern, page.style.dark, visible, Offset.zero);
+      canvas.drawPicture(_picture(0, hidden, () {
+        final rec = ui.PictureRecorder();
+        final c = Canvas(rec);
+        for (final st in page.strokes) {
+          if (!hidden.contains(st)) paintStroke(c, st);
+        }
+        return rec.endRecording();
+      }));
+      return;
+    }
+
+    final shadow = Paint()
+      ..color = const Color(0x22000000)
+      ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 6);
+    for (var i = 0; i < s._pageRects.length; i++) {
+      final r = s._pageRects[i];
+      if (!r.overlaps(visible)) continue;
+      canvas.drawRect(r.shift(const Offset(0, 2)), shadow);
+      canvas.save();
+      canvas.translate(r.left, r.top);
+      final page = s.nb.pages[i];
+      canvas.drawPicture(_picture(i, hidden, () {
+        final rec = ui.PictureRecorder();
+        paintPage(Canvas(rec), page, hidden: hidden);
+        return rec.endRecording();
+      }));
+      canvas.restore();
+    }
+  }
+
+  /// Picture cacheada por página; se regenera si cambian trazos, papel o selección.
+  ui.Picture _picture(int i, Set<Stroke> hidden, ui.Picture Function() build) {
+    final page = s.nb.pages[i];
+    final hiddenKey = s._selPage == i ? s._sel : const <Stroke>[];
+    final cached = s._pictureCache[page];
+    if (cached != null &&
+        identical(cached.$1, page.strokes) &&
+        identical(cached.$2, page.style) &&
+        identical(cached.$3, hiddenKey)) {
+      return cached.$4;
+    }
+    cached?.$4.dispose();
+    final pic = build();
+    s._pictureCache[page] = (page.strokes, page.style, hiddenKey, pic);
+    return pic;
+  }
+
+  @override
+  bool shouldRepaint(_PagesPainter old) => true;
+}
+
+class _OverlayPainter extends CustomPainter {
+  _OverlayPainter(this.s) : super(repaint: Listenable.merge([s._committed, s._overlay]));
+  final _EditorScreenState s;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    canvas.translate(s._pan.dx, s._pan.dy);
+    canvas.scale(s._scale);
+
+    if (s._live case final live?) {
+      final page = s._livePage!;
+      canvas.save();
+      canvas.translate(s._pageOrigin(page).dx, s._pageOrigin(page).dy);
+      if (!s.nb.infinite) canvas.clipRect(Offset.zero & s.nb.pages[page].style.size);
+      paintStroke(canvas, live);
+      canvas.restore();
+    }
+
+    if (s._lasso.length > 1) {
+      final o = s._pageOrigin(s._livePage!);
+      final path = Path()..addPolygon([for (final p in s._lasso) p + o], false);
+      canvas.drawPath(
+        path,
+        Paint()
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 1.5 / s._scale
+          ..color = const Color(0xFF2F6FEB),
+      );
+    }
+
+    if (s._selPage case final page?) {
+      final o = s._pageOrigin(page);
+      canvas.save();
+      canvas.translate(o.dx, o.dy);
+      canvas.save();
+      final a = s._selAnchor;
+      canvas.translate(a.dx + s._selDelta.dx, a.dy + s._selDelta.dy);
+      canvas.scale(s._selScale);
+      canvas.translate(-a.dx, -a.dy);
+      for (final st in s._sel) {
+        paintStroke(canvas, st);
+      }
+      canvas.restore();
+      final r = s._selRectNow;
+      final line = Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.2 / s._scale
+        ..color = const Color(0xFF2F6FEB);
+      canvas.drawRect(r, line);
+      canvas.drawCircle(r.bottomRight, 7 / s._scale, Paint()..color = const Color(0xFF2F6FEB));
+      canvas.drawCircle(r.bottomRight, 4 / s._scale, Paint()..color = Colors.white);
+      canvas.restore();
+    }
+  }
+
+  @override
+  bool shouldRepaint(_OverlayPainter old) => true;
+}
