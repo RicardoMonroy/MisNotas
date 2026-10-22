@@ -210,8 +210,8 @@ void paperGeometry(
 }
 
 /// Área con patrón de una página (respeta márgenes) y su origen de alineación.
-({Rect area, Offset origin}) pageInnerArea(PaperStyle s) {
-  final size = s.size;
+({Rect area, Offset origin}) pageInnerArea(PaperStyle s, [Size? pageSize]) {
+  final size = pageSize ?? s.size;
   final m = s.marginMm * mm;
   final area = Rect.fromLTRB(m, m, size.width - m, size.height - m);
   final origin = switch (s.pattern) {
@@ -225,10 +225,19 @@ void paperGeometry(
 }
 
 /// Dibuja el papel de una página completa (fondo, patrón, línea de margen).
-void paintPagePaper(Canvas canvas, PaperStyle s) {
-  final size = s.size;
+/// [background]: página de PDF ya rasterizada que sustituye al color de fondo.
+void paintPagePaper(Canvas canvas, PaperStyle s, {Size? pageSize, Image? background}) {
+  final size = pageSize ?? s.size;
   canvas.drawRect(Offset.zero & size, Paint()..color = s.background);
-  final (:area, :origin) = pageInnerArea(s);
+  if (background != null) {
+    canvas.drawImageRect(
+      background,
+      Rect.fromLTWH(0, 0, background.width.toDouble(), background.height.toDouble()),
+      Offset.zero & size,
+      Paint()..filterQuality = FilterQuality.medium,
+    );
+  }
+  final (:area, :origin) = pageInnerArea(s, size);
   paintPattern(canvas, s.pattern, s.dark, area, origin);
   if (s.marginMm > 0 && s.pattern == PaperPattern.lined) {
     canvas.drawLine(

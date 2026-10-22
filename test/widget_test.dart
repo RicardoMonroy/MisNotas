@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:misnotas/editor/editor_screen.dart';
 import 'package:misnotas/editor/instruments.dart';
+import 'package:misnotas/editor/signatures.dart';
 import 'package:misnotas/ink/recognize.dart';
 import 'package:misnotas/ink/stroke.dart';
 import 'package:misnotas/model/elements.dart';
@@ -15,6 +16,7 @@ import 'package:misnotas/model/paper.dart';
 import 'package:misnotas/platform/tablet_mapper.dart';
 import 'package:misnotas/render/raster.dart';
 import 'package:misnotas/storage/library.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 Stroke line(Offset a, Offset b) => Stroke(color: Colors.black, size: 4, kind: StrokeKind.pen, hasPressure: true)
   ..add(a, 0.5)
@@ -255,5 +257,24 @@ void main() {
     await m.up();
     await tester.pump();
     expect(nb.pages.first.strokes, hasLength(1));
+  });
+
+  test('nota adhesiva conserva su tipo al guardar y transformar', () {
+    final n = TextElement(pos: Offset.zero, text: 'Repasar', fontSize: 14, color: Colors.black, note: true);
+    expect(TextElement.fromJson(n.toJson()).note, isTrue);
+    expect(n.transformed(scale: 2).note, isTrue);
+    expect(n.copyWith(text: 'x').note, isTrue);
+  });
+
+  test('las firmas se guardan en la biblioteca', () async {
+    final dir = await Directory.systemTemp.createTemp('misnotas');
+    addTearDown(() => dir.delete(recursive: true));
+    SharedPreferences.setMockInitialValues({'libraryPath': dir.path});
+    await SignatureStore.save([
+      [line(const Offset(0, 0), const Offset(30, 10))],
+    ]);
+    final back = await SignatureStore.load();
+    expect(back.single.single.points.last.dx, 30);
+    expect(File('${dir.path}/.misnotas/firmas.json').existsSync(), isTrue);
   });
 }

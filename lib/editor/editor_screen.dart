@@ -21,6 +21,7 @@ import '../render/raster.dart';
 import '../storage/library.dart';
 import 'instruments.dart';
 import 'paper_sheet.dart';
+import 'signatures.dart';
 import 'text_dialog.dart';
 
 enum Tool { pen, highlighter, eraser, lasso, shape, text, laser, fadeInk }
@@ -54,6 +55,7 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
   double _scale = 1;
   Offset _pan = Offset.zero;
   Size _viewSize = Size.zero;
+  double _dpr = 1;
   bool _fitted = false;
   List<Rect> _pageRects = [];
 
@@ -185,7 +187,7 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
     _pageRects = [
       for (final p in nb.pages)
         () {
-          final s = p.style.size;
+          final s = p.size;
           final r = Rect.fromLTWH(-s.width / 2, y, s.width, s.height);
           y += s.height + _pageGap;
           return r;
@@ -859,6 +861,30 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
     _select(page, const [], [el]);
   }
 
+  Future<void> _insertNote() async {
+    final result = await showTextDialog(context, text: '', fontSize: 14, color: const Color(0xFF1F2328));
+    if (result == null || result.text.trim().isEmpty) return;
+    final t = TextElement(pos: Offset.zero, text: result.text, fontSize: result.fontSize, color: const Color(0xFF1F2328), note: true);
+    await RasterCache.instance.ensure(t);
+    _addCentered((c) => t.transformed(delta: c - t.size.center(Offset.zero)));
+  }
+
+  /// Inserta una firma guardada (unos 50 mm de ancho) seleccionada para colocarla.
+  Future<void> _insertSignature() async {
+    final sig = await showSignatureSheet(context, _color);
+    if (sig == null || sig.isEmpty || !mounted) return;
+    final page = _currentPage;
+    final b = strokesBounds(sig);
+    final k = 50 * mm / b.width;
+    final c = _toPage(page, _viewSize.center(Offset.zero));
+    final placed = [
+      for (final s in sig) s.transformed(scale: k, anchor: b.center, delta: c - b.center),
+    ];
+    _commit(page, strokes: [...nb.pages[page].strokes, ...placed]);
+    _setTool(Tool.lasso);
+    _select(page, placed);
+  }
+
   Future<void> _insertSticker() async {
     final sticker = await showStickerSheet(context);
     if (sticker == null) return;
@@ -873,7 +899,7 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
       if (f == null) return;
       final bytes = await f.xFile.readAsBytes();
       final img = (await (await ui.instantiateImageCodec(bytes)).getNextFrame()).image;
-      final maxW = nb.infinite ? 400.0 : nb.pages[_currentPage].style.size.width * 0.6;
+      final maxW = nb.infinite ? 400.0 : nb.pages[_currentPage].size.width * 0.6;
       final w = math.min(maxW, img.width.toDouble());
       final h = w * img.height / img.width;
       img.dispose();
@@ -891,7 +917,9 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
 
   void _addPage() {
     final i = _currentPage;
-    nb.pages.insert(i + 1, NotePage(style: nb.pages[i].style));
+    // Tras una página de PDF: página en blanco del mismo tamaño.
+    final prev = nb.pages[i];
+    nb.pages.insert(i + 1, NotePage(style: prev.style, customSize: prev.customSize));
     _afterPagesChanged();
     _pan = Offset(_pan.dx, 88 - _pageRects[i + 1].top * _scale);
     _committed.value++;
@@ -1061,6 +1089,7 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
             backgroundColor: bg,
             body: LayoutBuilder(
               builder: (context, constraints) {
+                _dpr = MediaQuery.devicePixelRatioOf(context);
                 _fitIfNeeded(constraints.biggest);
                 _viewSize = constraints.biggest;
                 return Stack(
@@ -1193,6 +1222,8 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
                 'png' => _export(pdf: false),
                 'image' => _insertImage(),
                 'sticker' => _insertSticker(),
+                'note' => _insertNote(),
+                'sign' => _insertSignature(),
                 'finger' => setState(() => _fingerDraws = !_fingerDraws),
                 final t when t.startsWith('tablet:') => _setTabletMode(TabletMapMode.values.byName(t.substring(7))),
                 _ => null,
@@ -1206,6 +1237,8 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
                 ],
                 const PopupMenuItem(value: 'image', child: ListTile(leading: Icon(Icons.add_photo_alternate_outlined), title: Text('Insertar imagen'))),
                 const PopupMenuItem(value: 'sticker', child: ListTile(leading: Icon(Icons.emoji_emotions_outlined), title: Text('Insertar sticker'))),
+                const PopupMenuItem(value: 'note', child: ListTile(leading: Icon(Icons.sticky_note_2_outlined), title: Text('Nota adhesiva'))),
+                const PopupMenuItem(value: 'sign', child: ListTile(leading: Icon(Icons.draw_outlined), title: Text('Firmar…'))),
                 const PopupMenuDivider(),
                 const PopupMenuItem(value: 'pdf', child: ListTile(leading: Icon(Icons.picture_as_pdf_outlined), title: Text('Exportar PDF'))),
                 PopupMenuItem(
@@ -1349,9 +1382,12 @@ class _PagesPainter extends CustomPainter {
       canvas.save();
       canvas.translate(r.left, r.top);
       final page = s.nb.pages[i];
+      final bg = page.pdf == null
+          ? null
+          : RasterCache.instance.pdfPage(s.nb, page.pdf!, s._scale * s._dpr);
       canvas.drawPicture(_picture(i, hidden, () {
         final rec = ui.PictureRecorder();
-        paintPage(Canvas(rec), page, hidden: hidden);
+        paintPage(Canvas(rec), page, hidden: hidden, background: bg);
         return rec.endRecording();
       }));
       canvas.restore();
@@ -1430,7 +1466,7 @@ class _OverlayPainter extends CustomPainter {
       final page = s._livePage!;
       canvas.save();
       canvas.translate(s._pageOrigin(page).dx, s._pageOrigin(page).dy);
-      if (!s.nb.infinite) canvas.clipRect(Offset.zero & s.nb.pages[page].style.size);
+      if (!s.nb.infinite) canvas.clipRect(Offset.zero & s.nb.pages[page].size);
       paintStroke(canvas, live);
       canvas.restore();
     }

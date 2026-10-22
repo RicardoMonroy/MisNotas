@@ -27,13 +27,16 @@ sealed class PageElement {
 /// [size] es el tamaño compuesto (lo actualiza el rasterizador; se guarda para
 /// conocer los límites antes de componer).
 class TextElement extends PageElement {
-  TextElement({required this.pos, required this.text, required this.fontSize, required this.color, Size? size})
+  TextElement({required this.pos, required this.text, required this.fontSize, required this.color, this.note = false, Size? size})
       : size = size ?? Size(math.max(fontSize, text.length * fontSize * 0.55), fontSize * 1.4);
 
   final Offset pos;
   final String text;
   final double fontSize;
   final Color color;
+
+  /// Nota adhesiva: se compone sobre un recuadro amarillo.
+  final bool note;
   Size size;
 
   /// Ancho máximo antes de partir líneas.
@@ -50,6 +53,7 @@ class TextElement extends PageElement {
         text: text ?? this.text,
         fontSize: fontSize ?? this.fontSize,
         color: color ?? this.color,
+        note: note,
         size: text == null && fontSize == null ? size : null,
       );
 
@@ -60,6 +64,7 @@ class TextElement extends PageElement {
         text: text,
         fontSize: fontSize * scale,
         color: color ?? this.color,
+        note: note,
         size: size * scale,
       );
 
@@ -71,6 +76,7 @@ class TextElement extends PageElement {
         'text': text,
         'fs': fontSize,
         'c': color.toARGB32(),
+        if (note) 'note': true,
         'w': size.width,
         'h': size.height,
       };
@@ -80,6 +86,7 @@ class TextElement extends PageElement {
         text: j['text'] as String,
         fontSize: (j['fs'] as num).toDouble(),
         color: Color(j['c'] as int),
+        note: j['note'] as bool? ?? false,
         size: j['w'] == null ? null : Size((j['w'] as num).toDouble(), (j['h'] as num).toDouble()),
       );
 }

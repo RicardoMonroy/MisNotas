@@ -7,8 +7,10 @@ import 'package:path/path.dart' as p;
 import 'package:permission_handler/permission_handler.dart';
 
 import '../editor/editor_screen.dart';
+import '../model/elements.dart';
 import '../model/notebook.dart';
 import '../model/paper.dart';
+import '../render/raster.dart';
 import '../storage/library.dart';
 
 class LibraryScreen extends StatefulWidget {
@@ -94,12 +96,14 @@ class _LibraryScreenState extends State<LibraryScreen> {
           children: [
             ListTile(leading: const Icon(Icons.menu_book_outlined), title: const Text('Cuaderno con páginas'), onTap: () => Navigator.pop(c, 'paged')),
             ListTile(leading: const Icon(Icons.all_inclusive), title: const Text('Lienzo infinito'), onTap: () => Navigator.pop(c, 'infinite')),
+            ListTile(leading: const Icon(Icons.picture_as_pdf_outlined), title: const Text('Importar PDF'), onTap: () => Navigator.pop(c, 'pdf')),
             ListTile(leading: const Icon(Icons.create_new_folder_outlined), title: const Text('Carpeta'), onTap: () => Navigator.pop(c, 'folder')),
           ],
         ),
       ),
     );
     if (choice == null || !mounted) return;
+    if (choice == 'pdf') return _importPdf();
     if (choice == 'folder') {
       final name = await _askName('Nueva carpeta', '');
       if (name == null) return;
@@ -122,6 +126,36 @@ class _LibraryScreenState extends State<LibraryScreen> {
       return;
     }
     await _openNotebook(file, nb);
+  }
+
+  /// Crea un cuaderno con una página por cada página del PDF (el PDF queda de fondo).
+  Future<void> _importPdf() async {
+    try {
+      final f = await FilePicker.pickFile(type: FileType.custom, allowedExtensions: const ['pdf']);
+      if (f == null) return;
+      final bytes = await f.xFile.readAsBytes();
+      final doc = await RasterCache.openPdf(bytes);
+      final id = ImageElement.newId();
+      final nb = Notebook(
+        infinite: false,
+        pdfs: {id: bytes},
+        pages: [
+          for (var i = 0; i < doc.pages.length; i++)
+            NotePage(
+              style: const PaperStyle(pattern: PaperPattern.blank),
+              pdf: (id: id, index: i),
+              customSize: Size(doc.pages[i].width, doc.pages[i].height),
+            ),
+        ],
+      );
+      await doc.dispose();
+      if (nb.pages.isEmpty) throw const FormatException('El PDF no tiene páginas');
+      final file = Library.freeNotebookFile(_dir!, p.basenameWithoutExtension(f.name));
+      await Library.save(file, nb);
+      await _openNotebook(file, nb);
+    } catch (e) {
+      _snack('No se pudo importar el PDF: $e');
+    }
   }
 
   Future<String?> _askName(String title, String initial) {

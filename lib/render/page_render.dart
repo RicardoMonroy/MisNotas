@@ -51,11 +51,11 @@ void paintContent(Canvas canvas, NotePage page, {Set<Object> hidden = const {}})
   }
 }
 
-/// Papel + contenido de una página, en coordenadas de página.
-void paintPage(Canvas canvas, NotePage page, {Set<Object> hidden = const {}}) {
-  paintPagePaper(canvas, page.style);
+/// Papel (o PDF de fondo) + contenido de una página, en coordenadas de página.
+void paintPage(Canvas canvas, NotePage page, {Set<Object> hidden = const {}, ui.Image? background}) {
+  paintPagePaper(canvas, page.style, pageSize: page.size, background: background);
   canvas.save();
-  canvas.clipRect(Offset.zero & page.style.size);
+  canvas.clipRect(Offset.zero & page.size);
   paintContent(canvas, page, hidden: hidden);
   canvas.restore();
 }
@@ -64,11 +64,12 @@ void paintPage(Canvas canvas, NotePage page, {Set<Object> hidden = const {}}) {
 Future<Uint8List> renderPagePng(Notebook nb, int index, {double pixelsPerPoint = 2, double? maxWidthPx}) async {
   final page = nb.pages[index];
   await RasterCache.instance.ensureAll(page.elements);
+  final background = page.pdf == null ? null : await RasterCache.instance.ensurePdfPage(nb, page.pdf!, pixelsPerPoint);
   final Rect area;
   if (nb.infinite) {
     area = (nb.inkBounds(index) ?? const Rect.fromLTWH(0, 0, 400, 300)).inflate(24);
   } else {
-    area = Offset.zero & page.style.size;
+    area = Offset.zero & page.size;
   }
   var scale = pixelsPerPoint;
   if (maxWidthPx != null && area.width * scale > maxWidthPx) scale = maxWidthPx / area.width;
@@ -83,7 +84,7 @@ Future<Uint8List> renderPagePng(Notebook nb, int index, {double pixelsPerPoint =
     paintPattern(canvas, s.pattern, s.dark, area, Offset.zero);
     paintContent(canvas, page);
   } else {
-    paintPage(canvas, page);
+    paintPage(canvas, page, background: background);
   }
   final image = await recorder.endRecording().toImage(
         (area.width * scale).ceil(),

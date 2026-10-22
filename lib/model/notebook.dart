@@ -8,12 +8,23 @@ import 'paper.dart';
 /// Contenido editable de una página; el historial guarda estas instantáneas.
 typedef PageContent = ({List<Stroke> strokes, List<PageElement> elements});
 
+/// Página de un PDF importado que hace de fondo: id del PDF en assets + índice.
+typedef PdfRef = ({String id, int index});
+
 class NotePage {
-  NotePage({required this.style, List<Stroke>? strokes, List<PageElement>? elements})
+  NotePage({required this.style, List<Stroke>? strokes, List<PageElement>? elements, this.pdf, this.customSize})
       : strokes = strokes ?? [],
         elements = elements ?? [];
 
   PaperStyle style;
+
+  /// Fondo de PDF (null en páginas normales).
+  final PdfRef? pdf;
+
+  /// Tamaño propio (páginas de PDF y las páginas en blanco insertadas entre ellas).
+  final Size? customSize;
+
+  Size get size => customSize ?? style.size;
 
   /// Se reemplaza la lista entera en cada cambio (nunca se muta in situ),
   /// para que el historial y la caché de dibujo comparen por identidad.
@@ -30,12 +41,22 @@ class NotePage {
 
   Map<String, dynamic> toJson() => {
         'style': style.toJson(),
+        if (pdf != null) 'pdf': {'id': pdf!.id, 'page': pdf!.index},
+        if (customSize != null) 'size': [customSize!.width, customSize!.height],
         'strokes': [for (final s in strokes) s.toJson()],
         'elements': [for (final e in elements) e.toJson()],
       };
 
   factory NotePage.fromJson(Map<String, dynamic> j, Map<String, Uint8List> assets) => NotePage(
         style: PaperStyle.fromJson(j['style'] as Map<String, dynamic>),
+        pdf: switch (j['pdf']) {
+          {'id': final String id, 'page': final int index} when assets.containsKey(id) => (id: id, index: index),
+          _ => null,
+        },
+        customSize: switch (j['size']) {
+          [final num w, final num h] => Size(w.toDouble(), h.toDouble()),
+          _ => null,
+        },
         strokes: [
           for (final s in j['strokes'] as List) Stroke.fromJson(s as Map<String, dynamic>),
         ],
@@ -47,7 +68,10 @@ class NotePage {
 }
 
 class Notebook {
-  Notebook({required this.infinite, required this.pages});
+  Notebook({required this.infinite, required this.pages, Map<String, Uint8List>? pdfs}) : pdfs = pdfs ?? {};
+
+  /// PDFs importados (id → bytes), guardados en assets/ del ZIP.
+  final Map<String, Uint8List> pdfs;
 
   factory Notebook.create({required bool infinite, required PaperStyle style}) =>
       Notebook(infinite: infinite, pages: [NotePage(style: style)]);
@@ -84,9 +108,11 @@ class Notebook {
     if (v > formatVersion) {
       throw FormatException('Cuaderno creado con una versión más nueva (formato $v)');
     }
+    final pages = [for (final p in j['pages'] as List) NotePage.fromJson(p as Map<String, dynamic>, assets)];
     return Notebook(
       infinite: j['infinite'] as bool? ?? false,
-      pages: [for (final p in j['pages'] as List) NotePage.fromJson(p as Map<String, dynamic>, assets)],
+      pdfs: {for (final p in pages) if (p.pdf != null) p.pdf!.id: assets[p.pdf!.id]!},
+      pages: pages,
     );
   }
 }

@@ -86,7 +86,8 @@ class Library {
   static Future<void> save(File file, Notebook nb, {Uint8List? thumbnail}) async {
     final archive = Archive()..add(ArchiveFile.string('document.json', jsonEncode(nb.toJson())));
     if (thumbnail != null) archive.add(ArchiveFile.bytes('thumbnail.png', thumbnail));
-    for (final img in {for (final i in nb.images) i.id: i.bytes}.entries) {
+    final assets = {for (final i in nb.images) i.id: i.bytes, ...nb.pdfs};
+    for (final img in assets.entries) {
       archive.add(ArchiveFile.bytes('assets/${img.key}', img.value));
     }
     final tmp = File('${file.path}.tmp');

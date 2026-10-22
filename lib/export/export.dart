@@ -24,8 +24,8 @@ Future<Uint8List> exportPdf(Notebook nb) async {
       patternArea = area;
       origin = Offset.zero;
     } else {
-      area = Offset.zero & style.size;
-      final inner = pageInnerArea(style);
+      area = Offset.zero & page.size;
+      final inner = pageInnerArea(style, page.size);
       patternArea = inner.area;
       origin = inner.origin;
     }
@@ -50,6 +50,15 @@ Future<Uint8List> exportPdf(Notebook nb) async {
     setColor(style.background);
     g.drawRect(0, 0, area.width, area.height);
     g.fillPath();
+
+    // PDF importado: se incrusta su página rasterizada (exportación aplanada).
+    if (page.pdf != null) {
+      final bg = await RasterCache.instance.ensurePdfPage(nb, page.pdf!, 4);
+      if (bg != null) {
+        final rgba = await bg.toByteData(format: ui.ImageByteFormat.rawRgba);
+        g.drawImage(PdfImage(doc, image: rgba!.buffer.asUint8List(), width: bg.width, height: bg.height, alpha: false), 0, 0, area.width, area.height);
+      }
+    }
 
     g.saveContext();
     clipTo(patternArea);
