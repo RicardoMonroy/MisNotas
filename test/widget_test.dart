@@ -7,6 +7,7 @@ import 'package:misnotas/editor/editor_screen.dart';
 import 'package:misnotas/ink/stroke.dart';
 import 'package:misnotas/model/notebook.dart';
 import 'package:misnotas/model/paper.dart';
+import 'package:misnotas/platform/tablet_mapper.dart';
 import 'package:misnotas/storage/library.dart';
 
 Stroke line(Offset a, Offset b) => Stroke(color: Colors.black, size: 4, kind: StrokeKind.pen, hasPressure: true)
@@ -41,6 +42,13 @@ void main() {
       expect(back.color, s.color);
       expect(back.points.last.dx, 100);
     });
+  });
+
+  test('containAspect encaja la proporción de la tableta centrada', () {
+    final wide = containAspect(const Rect.fromLTWH(0, 0, 2000, 1000), 1.6);
+    expect(wide, const Rect.fromLTWH(200, 0, 1600, 1000));
+    final tall = containAspect(const Rect.fromLTWH(0, 0, 800, 1000), 1.6);
+    expect(tall, const Rect.fromLTWH(0, 250, 800, 500));
   });
 
   test('paperGeometry de cuadrícula genera líneas dentro del área', () {

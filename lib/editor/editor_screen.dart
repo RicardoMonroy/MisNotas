@@ -12,6 +12,7 @@ import '../export/export.dart';
 import '../ink/stroke.dart';
 import '../model/notebook.dart';
 import '../model/paper.dart';
+import '../platform/tablet_mapper.dart';
 import '../render/page_render.dart';
 import '../storage/library.dart';
 import 'paper_sheet.dart';
@@ -91,17 +92,35 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
 
   final _pictureCache = Expando<(Object, Object, Object, ui.Picture)>();
 
+  // Tableta gráfica (Hyprland).
+  TabletMapMode _tabletMode = TabletMapMode.off;
+  Rect? _tabletRegion; // en coordenadas de la vista
+  Timer? _tabletPoll;
+  Timer? _tabletDebounce;
+  final Set<PointerDeviceKind> _loggedKinds = {};
+
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _layoutPages();
+    if (TabletMapper.supported) {
+      TabletMapper.instance.loadMode().then((m) {
+        if (mounted) _setTabletMode(m, persist: false);
+      });
+      _committed.addListener(() {
+        if (_tabletMode == TabletMapMode.page) _scheduleTabletUpdate();
+      });
+    }
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _saveNow();
+    _tabletPoll?.cancel();
+    _tabletDebounce?.cancel();
+    if (_tabletMode != TabletMapMode.off) TabletMapper.instance.restore();
     _committed.dispose();
     _overlay.dispose();
     super.dispose();
@@ -164,6 +183,7 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
   }
 
   void _fitIfNeeded(Size size) {
+    if (size != _viewSize && _tabletMode != TabletMapMode.off) _scheduleTabletUpdate();
     _viewSize = size;
     if (_fitted || size.isEmpty) return;
     _fitted = true;
@@ -326,7 +346,11 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
       e.kind == PointerDeviceKind.invertedStylus ||
       (e.kind == PointerDeviceKind.stylus && e.buttons & (kPrimaryStylusButton | kSecondaryStylusButton) != 0);
 
+  /// El ratón reporta rango 0–1 en Linux pero siempre presión máxima: se simula.
+  bool _hasPressure(PointerEvent e) => e.kind != PointerDeviceKind.mouse && e.pressureMax > e.pressureMin;
+
   double _pressure(PointerEvent e) {
+    if (!_hasPressure(e)) return 0.5;
     final range = e.pressureMax - e.pressureMin;
     return range > 0 ? ((e.pressure - e.pressureMin) / range).clamp(0.0, 1.0) : 0.5;
   }
@@ -369,6 +393,12 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
       return;
     }
 
+    assert(() {
+      if (_loggedKinds.add(e.kind)) {
+        debugPrint('Entrada: ${e.kind.name}, presión ${e.pressureMin}–${e.pressureMax}');
+      }
+      return true;
+    }());
     final page = _pageAt(pos);
     if (page == null) return;
     _clearSelection();
@@ -379,7 +409,7 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
       color: isHl ? _color.withValues(alpha: 0.35) : _color,
       size: isHl ? _size * 5 : _size * 2,
       kind: isHl ? StrokeKind.highlighter : StrokeKind.pen,
-      hasPressure: e.pressureMax > e.pressureMin,
+      hasPressure: _hasPressure(e),
     )..add(_toPage(page, pos), _pressure(e));
     _overlay.value++;
   }
@@ -554,6 +584,69 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
     }
   }
 
+  // ---------- Tableta gráfica ----------
+
+  void _setTabletMode(TabletMapMode m, {bool persist = true}) {
+    setState(() => _tabletMode = m);
+    if (persist) TabletMapper.instance.saveMode(m);
+    _tabletPoll?.cancel();
+    if (m == TabletMapMode.off) {
+      _tabletRegion = null;
+      _overlay.value++;
+      TabletMapper.instance.restore();
+      return;
+    }
+    // Sondeo lento para seguir movimientos/redimensiones de la ventana.
+    _tabletPoll = Timer.periodic(const Duration(seconds: 1), (_) => _updateTablet());
+    _updateTablet();
+  }
+
+  void _scheduleTabletUpdate() {
+    _tabletDebounce?.cancel();
+    _tabletDebounce = Timer(const Duration(milliseconds: 200), _updateTablet);
+  }
+
+  Future<void> _updateTablet() async {
+    if (_tabletMode == TabletMapMode.off || _viewSize.isEmpty) return;
+    // No mover el área a mitad de un trazo.
+    if (_inkPointer != null) return _scheduleTabletUpdate();
+    final mapper = TabletMapper.instance;
+    try {
+      final win = await mapper.windowRect();
+      if (win == null || !mounted || _tabletMode == TabletMapMode.off) return;
+      final view = Offset.zero & _viewSize;
+      var target = view;
+      if (_tabletMode == TabletMapMode.page && !nb.infinite) {
+        final r = _pageRects[_currentPage];
+        target = Rect.fromLTRB(
+          r.left * _scale + _pan.dx,
+          r.top * _scale + _pan.dy,
+          r.right * _scale + _pan.dx,
+          r.bottom * _scale + _pan.dy,
+        ).intersect(view);
+        if (target.isEmpty) target = view;
+      }
+      final region = containAspect(target, await mapper.aspect());
+      // Hyprland y Flutter pueden usar escalas distintas; sin barra de título
+      // la vista ocupa toda la ventana y basta un factor.
+      final k = win.width / _viewSize.width;
+      final top = win.height - _viewSize.height * k;
+      await mapper.apply(Rect.fromLTWH(
+        win.left + region.left * k,
+        win.top + top + region.top * k,
+        region.width * k,
+        region.height * k,
+      ));
+      if (region != _tabletRegion) {
+        _tabletRegion = region;
+        _overlay.value++;
+      }
+    } catch (e) {
+      _tabletPoll?.cancel();
+      if (mounted) _snack('No se pudo ajustar la tableta: $e');
+    }
+  }
+
   // ---------- UI ----------
 
   @override
@@ -692,6 +785,7 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
                 'pdf' => _export(pdf: true),
                 'png' => _export(pdf: false),
                 'finger' => setState(() => _fingerDraws = !_fingerDraws),
+                final t when t.startsWith('tablet:') => _setTabletMode(TabletMapMode.values.byName(t.substring(7))),
                 _ => null,
               },
               itemBuilder: (_) => [
@@ -707,6 +801,12 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
                   child: ListTile(leading: const Icon(Icons.image_outlined), title: Text(nb.infinite ? 'Exportar PNG' : 'Exportar página como PNG')),
                 ),
                 CheckedPopupMenuItem(value: 'finger', checked: _fingerDraws, child: const Text('Dibujar con el dedo')),
+                if (TabletMapper.supported) ...[
+                  const PopupMenuDivider(),
+                  const PopupMenuItem(enabled: false, height: 32, child: Text('Tableta gráfica')),
+                  for (final m in TabletMapMode.values)
+                    CheckedPopupMenuItem(value: 'tablet:${m.name}', checked: _tabletMode == m, child: Text(m.label)),
+                ],
               ],
             ),
           ],
@@ -831,6 +931,15 @@ class _OverlayPainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
+    if (s._tabletRegion case final r?) {
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(r.deflate(1), const Radius.circular(6)),
+        Paint()
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 1.5
+          ..color = const Color(0x592F6FEB),
+      );
+    }
     canvas.translate(s._pan.dx, s._pan.dy);
     canvas.scale(s._scale);
 

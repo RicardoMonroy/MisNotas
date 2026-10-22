@@ -132,7 +132,7 @@ Un archivo por cuaderno evita conflictos de sincronización parcial. Si más ade
 |---|---|---|
 | **0. Spike de tinta** ✅ código listo | Lienzo mínimo, trazos con presión, borrador, deshacer. Probar en Tab P11 Pro **y** en Linux con la S640 | Decides si la tinta se siente bien en ambos |
 | **1. MVP** ✅ código listo | Biblioteca con carpetas y búsqueda, cuadernos con páginas y lienzo infinito, 9 papeles, zoom/desplazamiento, lazo (mover, escalar, color, copiar, borrar), autoguardado, exportar PDF/PNG, carpeta configurable. Pendiente: rotar con el lazo, deshacer cambios de página/papel | Usas la app a diario para tus notas |
-| **2. Escritorio + UGEE** | Mapeo de tableta a ventana en Hyprland, atajos de teclado | Escribes con la S640 en Linux mapeada a la ventana |
+| **2. Escritorio + UGEE** ✅ código listo (Hyprland) | Menú ⋮ → Tableta gráfica: pantalla completa / ventana / página, respetando la proporción de la tableta; restaura el mapeo al salir o al siguiente arranque si la app se cayó. Sin barra de título GTK fuera de GNOME. Pendiente: Windows (Wintab), macOS, X11 | Escribes con la S640 en Linux mapeada a la ventana |
 | **3. Matemáticas y clase** | §4 v1, modo presentación pensado para compartir pantalla | Das clase por Teams/Zoom con la app |
 | **4. PDF** | §4 v2 | Anotas y firmas documentos |
 | **5. Pulido** | Temas, rendimiento con cuadernos grandes, accesibilidad, distribución (APK/F-Droid, AppImage/Flatpak, instalador Windows) | Versión 1.0 |
