@@ -1,4 +1,5 @@
 import 'dart:typed_data';
+import 'dart:ui' as ui;
 import 'dart:ui';
 
 import 'package:pdf/pdf.dart';
@@ -6,6 +7,7 @@ import 'package:pdf/pdf.dart';
 import '../model/elements.dart';
 import '../model/notebook.dart';
 import '../model/paper.dart';
+import '../render/raster.dart';
 
 /// PDF vectorial: papel y trazos como trazados, no como imagen.
 Future<Uint8List> exportPdf(Notebook nb) async {
@@ -13,6 +15,7 @@ Future<Uint8List> exportPdf(Notebook nb) async {
   for (var i = 0; i < nb.pages.length; i++) {
     final page = nb.pages[i];
     final style = page.style;
+    await RasterCache.instance.ensureAll(page.elements);
     final Rect area;
     final Offset origin;
     final Rect patternArea;
@@ -94,6 +97,13 @@ Future<Uint8List> exportPdf(Notebook nb) async {
             }
             g.strokePath();
           }
+        case TextElement() || ImageElement():
+          final img = RasterCache.instance.imageFor(e);
+          if (img == null) continue;
+          final rgba = await img.toByteData(format: ui.ImageByteFormat.rawRgba);
+          final pdfImg = PdfImage(doc, image: rgba!.buffer.asUint8List(), width: img.width, height: img.height);
+          final b = e.bounds;
+          g.drawImage(pdfImg, x(b.left), y(b.bottom), b.width, b.height);
       }
     }
     for (final s in page.strokes) {

@@ -16,12 +16,14 @@ import '../model/notebook.dart';
 import '../model/paper.dart';
 import '../platform/tablet_mapper.dart';
 import '../render/page_render.dart';
+import '../render/raster.dart';
 import '../storage/library.dart';
 import 'paper_sheet.dart';
+import 'text_dialog.dart';
 
-enum Tool { pen, highlighter, eraser, lasso, shape }
+enum Tool { pen, highlighter, eraser, lasso, shape, text }
 
-enum _InkMode { draw, erase, lasso, selMove, selScale, shapeCreate, shapeHandle, shapeMove, ignore }
+enum _InkMode { draw, erase, lasso, selMove, selScale, shapeCreate, shapeHandle, shapeMove, textTap, ignore }
 
 class EditorScreen extends StatefulWidget {
   const EditorScreen({super.key, required this.file, required this.notebook});
@@ -103,7 +105,7 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
   Future<void> _saving = Future.value();
   bool _dirty = false;
 
-  final _pictureCache = Expando<(Object, Object, Object, Object, ui.Picture)>();
+  var _pictureCache = Expando<(Object, Object, Object, Object, ui.Picture)>();
 
   // Tableta gráfica (Hyprland).
   TabletMapMode _tabletMode = TabletMapMode.off;
@@ -116,6 +118,7 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    RasterCache.instance.addListener(_onRasterReady);
     _layoutPages();
     if (TabletMapper.supported) {
       TabletMapper.instance.loadMode().then((m) {
@@ -130,6 +133,7 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    RasterCache.instance.removeListener(_onRasterReady);
     _saveNow();
     _tabletPoll?.cancel();
     _tabletDebounce?.cancel();
@@ -142,6 +146,13 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state != AppLifecycleState.resumed) _saveNow();
+  }
+
+  /// Un texto o imagen terminó de componerse: rehacer las Pictures cacheadas.
+  void _onRasterReady() {
+    _pictureCache = Expando();
+    _committed.value++;
+    _overlay.value++;
   }
 
   // ---------- Geometría ----------
@@ -411,6 +422,15 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
       return;
     }
 
+    if (_tool == Tool.text) {
+      final page = _pageAt(pos);
+      if (page == null) return;
+      _start(e, _InkMode.textTap);
+      _livePage = page;
+      _dragStart = _toPage(page, pos);
+      return;
+    }
+
     if (_tool == Tool.lasso) {
       if (_selPage != null) {
         final p = _toPage(_selPage!, pos);
@@ -481,6 +501,7 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
         _setActiveShape(_activeShape!.transformed(delta: p - _dragStart));
         _dragStart = p;
       case _InkMode.ignore:
+      case _InkMode.textTap:
         break;
       case _InkMode.erase:
         _eraseAt(pos);
@@ -519,6 +540,11 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
         if (before != null && before.entries.any((e) => !identical(e.value.elements, nb.pages[e.key].elements) || !identical(e.value.strokes, nb.pages[e.key].strokes))) {
           _pushHistory(before);
         }
+      case _InkMode.textTap:
+        final page = _livePage!;
+        final p = _dragStart;
+        final hit = nb.pages[page].elements.whereType<TextElement>().where((t) => t.hitTest(p, 4 / _scale)).lastOrNull;
+        _editText(page, hit, p);
       case _InkMode.lasso:
         final page = _livePage!;
         final path = Path()..addPolygon(_lasso, true);
@@ -666,6 +692,68 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
     } else {
       _pan -= keys.isShiftPressed ? Offset(e.scrollDelta.dy, 0) : e.scrollDelta;
       _committed.value++;
+    }
+  }
+
+  // ---------- Textos, stickers e imágenes ----------
+
+  Future<void> _editText(int page, TextElement? existing, Offset at) async {
+    final result = await showTextDialog(
+      context,
+      text: existing?.text ?? '',
+      fontSize: existing?.fontSize ?? 18,
+      color: existing?.color ?? _color,
+    );
+    if (result == null) return;
+    final els = nb.pages[page].elements;
+    if (existing == null) {
+      if (result.text.trim().isEmpty) return;
+      final t = TextElement(pos: at, text: result.text, fontSize: result.fontSize, color: _color);
+      await RasterCache.instance.ensure(t);
+      _commit(page, elements: [...els, t]);
+    } else if (result.text.trim().isEmpty) {
+      _commit(page, elements: [for (final e in els) if (!identical(e, existing)) e]);
+    } else {
+      final t = existing.copyWith(text: result.text, fontSize: result.fontSize);
+      await RasterCache.instance.ensure(t);
+      _commit(page, elements: [for (final e in els) identical(e, existing) ? t : e]);
+    }
+  }
+
+  /// Añade un elemento centrado en la vista y lo deja seleccionado con el lazo.
+  void _addCentered(PageElement Function(Offset center) make) {
+    final page = _currentPage;
+    final el = make(_toPage(page, _viewSize.center(Offset.zero)));
+    _commit(page, elements: [...nb.pages[page].elements, el]);
+    _setTool(Tool.lasso);
+    _select(page, const [], [el]);
+  }
+
+  Future<void> _insertSticker() async {
+    final sticker = await showStickerSheet(context);
+    if (sticker == null) return;
+    final t = TextElement(pos: Offset.zero, text: sticker, fontSize: 40, color: _color);
+    await RasterCache.instance.ensure(t);
+    _addCentered((c) => t.transformed(delta: c - t.size.center(Offset.zero)));
+  }
+
+  Future<void> _insertImage() async {
+    try {
+      final f = await FilePicker.pickFile(type: FileType.image);
+      if (f == null) return;
+      final bytes = await f.xFile.readAsBytes();
+      final img = (await (await ui.instantiateImageCodec(bytes)).getNextFrame()).image;
+      final maxW = nb.infinite ? 400.0 : nb.pages[_currentPage].style.size.width * 0.6;
+      final w = math.min(maxW, img.width.toDouble());
+      final h = w * img.height / img.width;
+      img.dispose();
+      _addCentered((c) => ImageElement(
+            id: ImageElement.newId(),
+            bytes: bytes,
+            rect: Rect.fromCenter(center: c, width: w, height: h),
+          ));
+    } catch (e) {
+      if (mounted) _snack('No se pudo insertar la imagen: $e');
     }
   }
 
@@ -830,6 +918,7 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
           const SingleActivator(LogicalKeyboardKey.keyE): () => _setTool(Tool.eraser),
           const SingleActivator(LogicalKeyboardKey.keyL): () => _setTool(Tool.lasso),
           const SingleActivator(LogicalKeyboardKey.keyF): () => _setTool(Tool.shape),
+          const SingleActivator(LogicalKeyboardKey.keyT): () => _setTool(Tool.text),
         },
         child: Focus(
           autofocus: true,
@@ -913,6 +1002,7 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
             toolBtn(Tool.highlighter, Icons.highlight, 'Resaltador (H)'),
             toolBtn(Tool.eraser, Icons.auto_fix_normal, 'Borrador (E)'),
             toolBtn(Tool.lasso, Icons.gesture, 'Lazo (L)'),
+            toolBtn(Tool.text, Icons.title, 'Texto y fórmulas (T)'),
             PopupMenuButton<ShapeType>(
               tooltip: 'Figuras (F)',
               icon: Icon(_shapeIcon(_shapeType), color: _tool == Tool.shape ? scheme.primary : null),
@@ -949,6 +1039,8 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
                 'delete' => _deletePage(),
                 'pdf' => _export(pdf: true),
                 'png' => _export(pdf: false),
+                'image' => _insertImage(),
+                'sticker' => _insertSticker(),
                 'finger' => setState(() => _fingerDraws = !_fingerDraws),
                 final t when t.startsWith('tablet:') => _setTabletMode(TabletMapMode.values.byName(t.substring(7))),
                 _ => null,
@@ -960,6 +1052,9 @@ class _EditorScreenState extends State<EditorScreen> with WidgetsBindingObserver
                   if (nb.pages.length > 1)
                     const PopupMenuItem(value: 'delete', child: ListTile(leading: Icon(Icons.delete_outline), title: Text('Eliminar página'))),
                 ],
+                const PopupMenuItem(value: 'image', child: ListTile(leading: Icon(Icons.add_photo_alternate_outlined), title: Text('Insertar imagen'))),
+                const PopupMenuItem(value: 'sticker', child: ListTile(leading: Icon(Icons.emoji_emotions_outlined), title: Text('Insertar sticker'))),
+                const PopupMenuDivider(),
                 const PopupMenuItem(value: 'pdf', child: ListTile(leading: Icon(Icons.picture_as_pdf_outlined), title: Text('Exportar PDF'))),
                 PopupMenuItem(
                   value: 'png',

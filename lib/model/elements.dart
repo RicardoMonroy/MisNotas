@@ -1,4 +1,5 @@
 import 'dart:math' as math;
+import 'dart:typed_data';
 import 'dart:ui';
 
 import 'paper.dart';
@@ -13,10 +14,121 @@ sealed class PageElement {
   PageElement transformed({Offset delta = Offset.zero, double scale = 1, Offset anchor = Offset.zero, Color? color});
   Map<String, dynamic> toJson();
 
-  static PageElement? fromJson(Map<String, dynamic> j) => switch (j['t']) {
+  /// [assets]: archivos binarios del cuaderno (imágenes) por id.
+  static PageElement? fromJson(Map<String, dynamic> j, Map<String, Uint8List> assets) => switch (j['t']) {
         'shape' => ShapeElement.fromJson(j),
-        _ => null, // tipo desconocido (versión más nueva): se ignora
+        'text' => TextElement.fromJson(j),
+        'image' when assets.containsKey(j['id']) => ImageElement.fromJson(j, assets[j['id']]!),
+        _ => null, // tipo desconocido (versión más nueva) o imagen perdida: se ignora
       };
+}
+
+/// Texto con fórmulas: lo que va entre `$…$` se compone como LaTeX.
+/// [size] es el tamaño compuesto (lo actualiza el rasterizador; se guarda para
+/// conocer los límites antes de componer).
+class TextElement extends PageElement {
+  TextElement({required this.pos, required this.text, required this.fontSize, required this.color, Size? size})
+      : size = size ?? Size(math.max(fontSize, text.length * fontSize * 0.55), fontSize * 1.4);
+
+  final Offset pos;
+  final String text;
+  final double fontSize;
+  final Color color;
+  Size size;
+
+  /// Ancho máximo antes de partir líneas.
+  static const maxWidth = 480.0;
+
+  @override
+  Rect get bounds => pos & size;
+
+  @override
+  bool hitTest(Offset p, double tolerance) => bounds.inflate(tolerance).contains(p);
+
+  TextElement copyWith({String? text, double? fontSize, Color? color}) => TextElement(
+        pos: pos,
+        text: text ?? this.text,
+        fontSize: fontSize ?? this.fontSize,
+        color: color ?? this.color,
+        size: text == null && fontSize == null ? size : null,
+      );
+
+  @override
+  TextElement transformed({Offset delta = Offset.zero, double scale = 1, Offset anchor = Offset.zero, Color? color}) =>
+      TextElement(
+        pos: anchor + (pos - anchor) * scale + delta,
+        text: text,
+        fontSize: fontSize * scale,
+        color: color ?? this.color,
+        size: size * scale,
+      );
+
+  @override
+  Map<String, dynamic> toJson() => {
+        't': 'text',
+        'x': pos.dx,
+        'y': pos.dy,
+        'text': text,
+        'fs': fontSize,
+        'c': color.toARGB32(),
+        'w': size.width,
+        'h': size.height,
+      };
+
+  factory TextElement.fromJson(Map<String, dynamic> j) => TextElement(
+        pos: Offset((j['x'] as num).toDouble(), (j['y'] as num).toDouble()),
+        text: j['text'] as String,
+        fontSize: (j['fs'] as num).toDouble(),
+        color: Color(j['c'] as int),
+        size: j['w'] == null ? null : Size((j['w'] as num).toDouble(), (j['h'] as num).toDouble()),
+      );
+}
+
+/// Imagen insertada. Los bytes se guardan aparte en el ZIP (assets/[id]).
+class ImageElement extends PageElement {
+  ImageElement({required this.id, required this.bytes, required this.rect});
+
+  final String id;
+  final Uint8List bytes;
+  final Rect rect;
+
+  static String newId() =>
+      '${DateTime.now().microsecondsSinceEpoch.toRadixString(36)}${math.Random().nextInt(1 << 30).toRadixString(36)}';
+
+  @override
+  Rect get bounds => rect;
+
+  @override
+  bool hitTest(Offset p, double tolerance) => rect.inflate(tolerance).contains(p);
+
+  @override
+  ImageElement transformed({Offset delta = Offset.zero, double scale = 1, Offset anchor = Offset.zero, Color? color}) =>
+      ImageElement(
+        id: id,
+        bytes: bytes,
+        rect: Rect.fromLTWH(
+          anchor.dx + (rect.left - anchor.dx) * scale + delta.dx,
+          anchor.dy + (rect.top - anchor.dy) * scale + delta.dy,
+          rect.width * scale,
+          rect.height * scale,
+        ),
+      );
+
+  @override
+  Map<String, dynamic> toJson() => {
+        't': 'image',
+        'id': id,
+        'r': [rect.left, rect.top, rect.width, rect.height],
+      };
+
+  factory ImageElement.fromJson(Map<String, dynamic> j, Uint8List bytes) {
+    final r = (j['r'] as List).cast<num>();
+    return ImageElement(
+      id: j['id'] as String,
+      bytes: bytes,
+      rect: Rect.fromLTWH(r[0].toDouble(), r[1].toDouble(), r[2].toDouble(), r[3].toDouble()),
+    );
+  }
 }
 
 enum ShapeType {

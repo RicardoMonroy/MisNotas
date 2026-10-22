@@ -7,6 +7,7 @@ import '../ink/stroke.dart';
 import '../model/elements.dart';
 import '../model/notebook.dart';
 import '../model/paper.dart';
+import 'raster.dart';
 
 void paintStroke(Canvas canvas, Stroke s) {
   canvas.drawPath(s.path, Paint()..color = s.color);
@@ -24,7 +25,20 @@ void paintElement(Canvas canvas, PageElement e) {
           ..strokeJoin = StrokeJoin.round
           ..color = e.color,
       );
+    case TextElement():
+      if (RasterCache.instance.imageFor(e) case final img?) _drawImage(canvas, img, e.bounds);
+    case ImageElement():
+      if (RasterCache.instance.imageFor(e) case final img?) _drawImage(canvas, img, e.rect);
   }
+}
+
+void _drawImage(Canvas canvas, ui.Image img, Rect dst) {
+  canvas.drawImageRect(
+    img,
+    Rect.fromLTWH(0, 0, img.width.toDouble(), img.height.toDouble()),
+    dst,
+    Paint()..filterQuality = FilterQuality.medium,
+  );
 }
 
 /// Elementos y trazos (sin papel), omitiendo los de [hidden].
@@ -49,6 +63,7 @@ void paintPage(Canvas canvas, NotePage page, {Set<Object> hidden = const {}}) {
 /// Rasteriza una página (o, en lienzo infinito, el área con tinta) a PNG.
 Future<Uint8List> renderPagePng(Notebook nb, int index, {double pixelsPerPoint = 2, double? maxWidthPx}) async {
   final page = nb.pages[index];
+  await RasterCache.instance.ensureAll(page.elements);
   final Rect area;
   if (nb.infinite) {
     area = (nb.inkBounds(index) ?? const Rect.fromLTWH(0, 0, 400, 300)).inflate(24);

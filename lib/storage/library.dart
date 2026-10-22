@@ -74,7 +74,11 @@ class Library {
     final archive = ZipDecoder().decodeBytes(await file.readAsBytes());
     final doc = archive.findFile('document.json');
     if (doc == null) throw const FormatException('Archivo sin document.json');
-    return Notebook.fromJson(jsonDecode(utf8.decode(doc.content)) as Map<String, dynamic>);
+    final assets = {
+      for (final f in archive.files)
+        if (f.isFile && f.name.startsWith('assets/')) f.name.substring(7): f.content,
+    };
+    return Notebook.fromJson(jsonDecode(utf8.decode(doc.content)) as Map<String, dynamic>, assets);
   }
 
   /// Escribe en un temporal y renombra: si algo falla a medias, el archivo
@@ -82,6 +86,9 @@ class Library {
   static Future<void> save(File file, Notebook nb, {Uint8List? thumbnail}) async {
     final archive = Archive()..add(ArchiveFile.string('document.json', jsonEncode(nb.toJson())));
     if (thumbnail != null) archive.add(ArchiveFile.bytes('thumbnail.png', thumbnail));
+    for (final img in {for (final i in nb.images) i.id: i.bytes}.entries) {
+      archive.add(ArchiveFile.bytes('assets/${img.key}', img.value));
+    }
     final tmp = File('${file.path}.tmp');
     await tmp.writeAsBytes(ZipEncoder().encodeBytes(archive), flush: true);
     await tmp.rename(file.path);

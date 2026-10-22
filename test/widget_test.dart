@@ -1,5 +1,6 @@
 import 'dart:io';
 import 'dart:math' as math;
+import 'dart:typed_data';
 import 'dart:ui';
 
 import 'package:flutter/material.dart';
@@ -11,6 +12,7 @@ import 'package:misnotas/model/elements.dart';
 import 'package:misnotas/model/notebook.dart';
 import 'package:misnotas/model/paper.dart';
 import 'package:misnotas/platform/tablet_mapper.dart';
+import 'package:misnotas/render/raster.dart';
 import 'package:misnotas/storage/library.dart';
 
 Stroke line(Offset a, Offset b) => Stroke(color: Colors.black, size: 4, kind: StrokeKind.pen, hasPressure: true)
@@ -167,5 +169,35 @@ void main() {
     await tester.tap(find.byTooltip('Deshacer'));
     await tester.pump();
     expect(nb.pages.first.elements, isEmpty);
+  });
+
+  testWidgets('texto con LaTeX se compone fuera de pantalla', (tester) async {
+    await tester.runAsync(() async {
+      final t = TextElement(pos: Offset.zero, text: r'Área: $\frac{b \cdot h}{2}$', fontSize: 18, color: Colors.black);
+      await RasterCache.instance.ensure(t);
+      final img = RasterCache.instance.imageFor(t);
+      expect(img, isNotNull);
+      expect(t.size.width, greaterThan(40));
+      expect(t.size.height, greaterThan(18));
+      expect(img!.width, (t.size.width * RasterCache.textPixelRatio).ceil());
+    });
+  });
+
+  test('imágenes se guardan como assets y vuelven al cargar', () async {
+    final dir = await Directory.systemTemp.createTemp('misnotas');
+    addTearDown(() => dir.delete(recursive: true));
+    final nb = Notebook.create(infinite: true, style: const PaperStyle());
+    final bytes = Uint8List.fromList(List.generate(64, (i) => i));
+    nb.pages.first.elements = [
+      ImageElement(id: 'abc', bytes: bytes, rect: const Rect.fromLTWH(1, 2, 30, 40)),
+      TextElement(pos: const Offset(5, 5), text: r'$x^2$', fontSize: 12, color: Colors.blue),
+    ];
+    final f = File('${dir.path}/i.misnota');
+    await Library.save(f, nb);
+    final back = await Library.load(f);
+    final img = back.pages.first.elements.whereType<ImageElement>().single;
+    expect(img.bytes, bytes);
+    expect(img.rect, const Rect.fromLTWH(1, 2, 30, 40));
+    expect(back.pages.first.elements.whereType<TextElement>().single.text, r'$x^2$');
   });
 }

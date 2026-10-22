@@ -1,3 +1,4 @@
+import 'dart:typed_data';
 import 'dart:ui';
 
 import '../ink/stroke.dart';
@@ -33,14 +34,14 @@ class NotePage {
         'elements': [for (final e in elements) e.toJson()],
       };
 
-  factory NotePage.fromJson(Map<String, dynamic> j) => NotePage(
+  factory NotePage.fromJson(Map<String, dynamic> j, Map<String, Uint8List> assets) => NotePage(
         style: PaperStyle.fromJson(j['style'] as Map<String, dynamic>),
         strokes: [
           for (final s in j['strokes'] as List) Stroke.fromJson(s as Map<String, dynamic>),
         ],
         elements: [
           for (final e in (j['elements'] as List?) ?? const [])
-            ?PageElement.fromJson(e as Map<String, dynamic>),
+            ?PageElement.fromJson(e as Map<String, dynamic>, assets),
         ],
       );
 }
@@ -75,14 +76,17 @@ class Notebook {
         'pages': [for (final p in pages) p.toJson()],
       };
 
-  factory Notebook.fromJson(Map<String, dynamic> j) {
+  /// Imágenes de todas las páginas (para guardarlas en el ZIP).
+  Iterable<ImageElement> get images => pages.expand((p) => p.elements).whereType<ImageElement>();
+
+  factory Notebook.fromJson(Map<String, dynamic> j, [Map<String, Uint8List> assets = const {}]) {
     final v = j['format'] as int? ?? 0;
     if (v > formatVersion) {
       throw FormatException('Cuaderno creado con una versión más nueva (formato $v)');
     }
     return Notebook(
       infinite: j['infinite'] as bool? ?? false,
-      pages: [for (final p in j['pages'] as List) NotePage.fromJson(p as Map<String, dynamic>)],
+      pages: [for (final p in j['pages'] as List) NotePage.fromJson(p as Map<String, dynamic>, assets)],
     );
   }
 }
