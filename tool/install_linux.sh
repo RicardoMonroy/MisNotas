@@ -1,16 +1,26 @@
 #!/usr/bin/env bash
-# Compila MisNotas en release y lo instala para el usuario actual:
-# binario en ~/.local/share/misnotas y lanzador en el menú de aplicaciones.
+# Instala MisNotas para el usuario actual: binario en ~/.local/share/misnotas
+# y lanzador en el menú de aplicaciones.
+# - Dentro del paquete descargado (bundle/ junto a este script): usa ese binario.
+# - Dentro del repositorio: compila primero en modo release.
 set -euo pipefail
-cd "$(dirname "$0")/.."
+here="$(cd "$(dirname "$0")" && pwd)"
 
-flutter build linux --release
+if [[ -x "$here/bundle/misnotas" ]]; then
+  bundle="$here/bundle"
+  icon="$here/icon.png"
+else
+  cd "$here/.."
+  flutter build linux --release
+  bundle="$PWD/build/linux/x64/release/bundle"
+  icon="$PWD/assets/icon/icon.png"
+fi
 
 dest="$HOME/.local/share/misnotas"
 rm -rf "$dest"
 mkdir -p "$dest"
-cp -r build/linux/x64/release/bundle/. "$dest/"
-cp assets/icon/icon.png "$dest/icon.png"
+cp -r "$bundle/." "$dest/"
+cp "$icon" "$dest/icon.png"
 
 apps="$HOME/.local/share/applications"
 mkdir -p "$apps"
