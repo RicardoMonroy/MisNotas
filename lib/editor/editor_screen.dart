@@ -1718,7 +1718,7 @@ class _OverlayPainter extends CustomPainter {
       canvas.restore();
     }
 
-    s._instrument?.paint(canvas, s._scale);
+    s._instrument?.paint(canvas, s._scale, dark: s.nb.pages[s._currentPage].style.dark);
 
     if ((s._activeShape, s._shapePage) case (final shape?, final page?) when s._tool == Tool.shape) {
       final o = s._pageOrigin(page);

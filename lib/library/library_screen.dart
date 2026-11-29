@@ -426,7 +426,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
         future: _thumb(f),
         builder: (_, snap) => snap.data == null
             ? const Icon(Icons.description_outlined, size: 48)
-            : Image.memory(snap.data!, fit: BoxFit.cover, alignment: Alignment.topCenter),
+            : Image.memory(snap.data!, fit: BoxFit.contain),
       ),
       title: Library.titleOf(f),
       subtitle: '${modified.day}/${modified.month}/${modified.year}',

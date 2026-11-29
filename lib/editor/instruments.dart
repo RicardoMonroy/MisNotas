@@ -103,7 +103,9 @@ class Instrument {
   /// Ángulo en grados (0–359) para mostrarlo.
   int get degrees => ((-angle * 180 / math.pi) % 360).round() % 360;
 
-  void paint(Canvas canvas, double viewScale) {
+  /// [dark]: papel oscuro (pizarra), marcas claras para que se vean.
+  void paint(Canvas canvas, double viewScale, {bool dark = false}) {
+    final markColor = dark ? const Color(0xCCF5F5F5) : const Color(0xCC1F2328);
     final body = outline;
     canvas.drawPath(body, Paint()..color = const Color(0x1F2F6FEB));
     canvas.drawPath(
@@ -115,11 +117,11 @@ class Instrument {
     );
     final tick = Paint()
       ..strokeWidth = 0.8 / viewScale
-      ..color = const Color(0xCC1F2328);
+      ..color = markColor;
 
     void label(String text, Offset localPos, double rotation) {
       final tp = TextPainter(
-        text: TextSpan(text: text, style: const TextStyle(fontSize: 8, color: Color(0xCC1F2328))),
+        text: TextSpan(text: text, style: TextStyle(fontFamily: 'Roboto', fontSize: 8, color: markColor)),
         textDirection: TextDirection.ltr,
       )..layout();
       canvas.save();
@@ -161,7 +163,7 @@ class Instrument {
     canvas.drawCircle(handle, 9 / viewScale, Paint()..color = const Color(0xFF2F6FEB));
     canvas.drawCircle(handle, 5 / viewScale, Paint()..color = const Color(0xFFFFFFFF));
     final tp = TextPainter(
-      text: TextSpan(text: '$degrees°', style: TextStyle(fontSize: 12 / viewScale, color: const Color(0xFF2F6FEB))),
+      text: TextSpan(text: '$degrees°', style: TextStyle(fontFamily: 'Roboto', fontSize: 12 / viewScale, color: const Color(0xFF2F6FEB))),
       textDirection: TextDirection.ltr,
     )..layout();
     final at = toWorld(switch (type) {

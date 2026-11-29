@@ -134,7 +134,7 @@ Widget noteBox(Widget child, double fontSize) => Container(
 
 /// Texto con segmentos `$…$` compuestos como fórmulas.
 Widget richText(String text, double fontSize, Color color) {
-  final style = TextStyle(fontSize: fontSize, color: color, height: 1.3);
+  final style = TextStyle(fontFamily: 'Roboto', fontSize: fontSize, color: color, height: 1.3);
   final parts = text.split(r'$');
   return Text.rich(
     TextSpan(

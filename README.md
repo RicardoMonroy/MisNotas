@@ -8,6 +8,8 @@ Cuaderno digital para escribir a mano: minimalista por fuera y potente por dentr
 
 [**⬇ Descargar la última versión**](https://github.com/RicardoMonroy/MisNotas/releases/latest)
 
+![Editor: clase de función cuadrática con fórmulas LaTeX, figuras, resaltador y nota adhesiva](docs/screenshots/editor.png)
+
 ---
 
 ## Funciones
@@ -21,11 +23,17 @@ Cuaderno digital para escribir a mano: minimalista por fuera y potente por dentr
 - Deshacer y rehacer.
 
 ### Páginas y papel
+
+![Biblioteca con carpetas y miniaturas de cuadernos](docs/screenshots/biblioteca.png)
+
 - Cuadernos con páginas (A4, Carta, A5 o Pizarra 16:9, en vertical u horizontal) o **lienzo infinito**.
 - 9 papeles: blanco, rayado, cuadrícula de 5 mm, cuadrícula de 1 cm, puntos, milimétrico, plano cartesiano, isométrico y pentagrama.
 - Fondo claro u oscuro (pizarra) y márgenes configurables.
 
 ### Matemáticas y clase
+
+![Pizarra oscura con un triángulo, fórmulas y el transportador](docs/screenshots/pizarra.png)
+
 - **Figuras editables:** línea, flecha, rectángulo, elipse, círculo, triángulo y ejes con marcas.
 - **Reconocimiento de figuras:** si dibujas un círculo, un triángulo o una línea y mantienes el lápiz quieto un momento, se convierte en una figura limpia.
 - **Texto con fórmulas LaTeX:** escribe `$\frac{b \cdot h}{2}$` dentro del texto y se compone como fórmula.
@@ -170,6 +178,12 @@ flutter run -d linux
 ```
 
 En vez de `-d linux` puedes usar `-d windows`, `-d macos` o el id de tu dispositivo Android (`flutter devices` lo muestra).
+
+### Regenerar las capturas de este README
+```bash
+SCREENSHOTS=1 flutter test test/docs_screenshots_test.dart
+```
+Las imágenes se guardan en `docs/screenshots/`.
 
 ### Publicar una versión
 Sube un tag `v*`; el workflow compila las cuatro plataformas y crea el Release con los archivos. Por ejemplo:
